@@ -1,0 +1,231 @@
+# Plan on pull requests (posted as a PR comment), apply on pushes to main that
+# change the infrastructure. The apply plans again: environment reviewers
+# approve a commit, not the PR's plan, and required status checks on main are
+# what keep failed or unplanned commits away from it (docs/ci-cd.md, step 6).
+# AWS access is OIDC only: short-lived credentials for the roles created by
+# bootstrap with enable_github_oidc = true. No AWS keys are stored in GitHub.
+#
+# The apply job's `if:` is not a security boundary: anyone who can push a
+# branch can edit this file there. AWS trusts the apply role for any job in the
+# `production` environment (sub = repo:<repo>:environment:production names no
+# branch), so that environment MUST allow deployments from `main` only; with
+# bootstrap's github_oidc_sub_includes_ref the trust also requires
+# refs/heads/main. See docs/ci-cd.md, steps 1 and 3.
+#
+# Each job runs only when the repository variables it needs are set, so the
+# workflow skips cleanly in a repository without an AWS account attached.
+# Repository variables (Settings > Secrets and variables > Actions > Variables):
+#   AWS_REGION             region of the stack and of the state bucket
+#   AWS_PLAN_ROLE_ARN      bootstrap output github_plan_role_arn
+#   AWS_APPLY_ROLE_ARN     bootstrap output github_apply_role_arn
+#   TF_STATE_BUCKET        bootstrap output state_bucket_name
+#   TF_STATE_KMS_KEY_ID    bootstrap output state_kms_key_arn
+#   TF_STATE_KEY           optional, default eks-karpenter-poc/terraform.tfstate
+#   CLUSTER_ADMIN_ARNS     JSON list of cluster admins; must include AWS_APPLY_ROLE_ARN
+#   CLUSTER_READONLY_ARNS  JSON list of read-only principals; must include AWS_PLAN_ROLE_ARN
+#
+# Written for the repository root (.github/workflows/). It is kept under
+# terraform/.github/ only because the submission allows no other top-level
+# folder; move the folder to the root to activate it (see docs/ci-cd.md).
+name: Deploy
+
+on:
+  pull_request:
+    paths:
+      - terraform/**
+      - .github/workflows/**
+  # Apply only when something the root stack is built from changes. Docs,
+  # tests, examples, scripts, local tooling, the bootstrap stack (applied by
+  # hand) and the CI workflow never reach `terraform apply`. Later "!" patterns
+  # exclude what earlier ones include. A path missing here only costs an extra
+  # apply; a wrongly excluded one would skip a real change, so only paths the
+  # root stack never reads are excluded.
+  push:
+    branches: [main]
+    paths:
+      - terraform/**
+      - .github/workflows/deploy.yml
+      - "!**/*.md"
+      - "!terraform/docs/**"
+      - "!terraform/tests/**"
+      - "!terraform/charts/*/tests/**"
+      - "!terraform/examples/**"
+      - "!terraform/scripts/**"
+      - "!terraform/bootstrap/**"
+      - "!terraform/Makefile"
+      - "!terraform/.checkov.yaml"
+      - "!terraform/.tflint.hcl"
+      - "!terraform/terraform.tfvars.example"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: terraform
+
+env:
+  TERRAFORM_VERSION: 1.17.3
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  TF_STATE_KEY: ${{ vars.TF_STATE_KEY || 'eks-karpenter-poc/terraform.tfstate' }}
+  TF_STATE_KMS_KEY_ID: ${{ vars.TF_STATE_KMS_KEY_ID }}
+  TF_VAR_region: ${{ vars.AWS_REGION }}
+  # CI manages cluster access through explicit access entries instead of the
+  # quick start's "whoever applies is admin", which would flip between
+  # identities on every apply.
+  TF_VAR_enable_cluster_creator_admin_permissions: "false"
+  TF_VAR_cluster_admin_principal_arns: ${{ vars.CLUSTER_ADMIN_ARNS || '[]' }}
+  TF_VAR_cluster_readonly_principal_arns: ${{ vars.CLUSTER_READONLY_ARNS || '[]' }}
+
+jobs:
+  plan:
+    name: Plan
+    # Pull requests from forks get no OIDC token and must not reach AWS.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.AWS_PLAN_ROLE_ARN != '' && vars.AWS_REGION != '' &&
+      vars.TF_STATE_BUCKET != '' && vars.TF_STATE_KMS_KEY_ID != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS
+      pull-requests: write # plan comment
+    concurrency:
+      group: terraform-plan-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # The Helm provider reads the release secrets during plan.
+      - name: Check that the plan role can read the cluster
+        if: ${{ !contains(vars.CLUSTER_READONLY_ARNS, vars.AWS_PLAN_ROLE_ARN) && !contains(vars.CLUSTER_ADMIN_ARNS, vars.AWS_PLAN_ROLE_ARN) }}
+        run: |
+          echo "::error::Add AWS_PLAN_ROLE_ARN to the CLUSTER_READONLY_ARNS repository variable."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: terraform-plan-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Terraform init
+        run: >-
+          terraform init
+          -backend-config="bucket=$TF_STATE_BUCKET"
+          -backend-config="key=$TF_STATE_KEY"
+          -backend-config="region=$AWS_REGION"
+          -backend-config="kms_key_id=$TF_STATE_KMS_KEY_ID"
+          -backend-config=use_lockfile=true
+          -backend-config=encrypt=true
+      # A plan writes nothing, so it takes no state lock. The plan role
+      # therefore has no write access to the state bucket at all.
+      - name: Terraform plan
+        run: terraform plan -lock=false -out=tfplan
+      - name: Render the plan
+        run: terraform show -no-color tfplan > plan.txt
+      - name: Job summary
+        run: |
+          {
+            echo '### Terraform plan'
+            echo '```'
+            head -c 900000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Comment the plan on the pull request
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLAN_FILE: terraform/plan.txt
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- terraform-plan -->';
+            const limit = 60000; // GitHub caps comments at 65536 characters
+            let plan = fs.readFileSync(process.env.PLAN_FILE, 'utf8');
+            const summary = (plan.match(/^(Plan: .*|No changes\..*)$/m) || ['see the plan below'])[0];
+            if (plan.length > limit) {
+              plan = `${plan.slice(0, limit)}\n\n... truncated, the full plan is in the job summary`;
+            }
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const sha = context.payload.pull_request.head.sha.slice(0, 7);
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const body = [
+              marker,
+              `#### Terraform plan for ${sha}: ${summary}`,
+              '',
+              '<details><summary>Show plan</summary>',
+              '',
+              '```',
+              plan,
+              '```',
+              '',
+              '</details>',
+              '',
+              `[Workflow run](${run})`,
+            ].join('\n');
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const previous = comments.find((c) => c.user?.type === 'Bot' && c.body?.includes(marker));
+            if (previous) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+  apply:
+    name: Apply
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      vars.AWS_APPLY_ROLE_ARN != '' && vars.AWS_REGION != '' &&
+      vars.TF_STATE_BUCKET != '' && vars.TF_STATE_KMS_KEY_ID != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60 # the OIDC role session lasts one hour
+    # The apply role trusts only jobs in this environment. The environment's
+    # deployment-branch rule (main only, mandatory) is what keeps other branches
+    # out; its required reviewers approve each apply.
+    environment: production
+    concurrency:
+      group: terraform-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS
+    steps:
+      # With creator permissions off, the apply role only keeps access to the
+      # cluster it manages through CLUSTER_ADMIN_ARNS.
+      - name: Check that the apply role stays cluster admin
+        if: ${{ !contains(vars.CLUSTER_ADMIN_ARNS, vars.AWS_APPLY_ROLE_ARN) }}
+        run: |
+          echo "::error::Add AWS_APPLY_ROLE_ARN to the CLUSTER_ADMIN_ARNS repository variable."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          role-session-name: terraform-apply-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Terraform init
+        run: >-
+          terraform init
+          -backend-config="bucket=$TF_STATE_BUCKET"
+          -backend-config="key=$TF_STATE_KEY"
+          -backend-config="region=$AWS_REGION"
+          -backend-config="kms_key_id=$TF_STATE_KMS_KEY_ID"
+          -backend-config=use_lockfile=true
+          -backend-config=encrypt=true
+      - name: Terraform apply
+        run: terraform apply -auto-approve -input=false -lock-timeout=10m
