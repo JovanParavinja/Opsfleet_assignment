@@ -1,0 +1,3 @@
+# Unit tests run from the chart directory; keep them out of the packaged chart
+# (and out of the release object Helm stores in the cluster).
+tests/

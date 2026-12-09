@@ -1,0 +1,108 @@
+# Example inputs for the root stack. Copy it to terraform.tfvars (git-ignored,
+# loaded automatically) and uncomment what you want to change. Values shown
+# are the defaults from variables.tf unless marked "Example". The bootstrap
+# stack has its own inputs: see bootstrap/variables.tf.
+
+################################################################################
+# General
+################################################################################
+
+# AWS region for the VPC and the cluster. us-east-1 has the widest Graviton
+# and Spot capacity.
+# region = "us-east-1"
+
+# Cluster name, also the prefix of VPC, IAM and Karpenter resource names.
+# 3-20 lowercase letters, digits and hyphens (IAM name_prefix limit).
+# name = "eks-karpenter-poc"
+
+# Extra tags for every AWS resource (provider default_tags) and every
+# instance Karpenter launches. Project, ManagedBy and Repository are always set.
+# Example (default: {}):
+# tags = {
+#   Owner      = "platform-team"
+#   CostCenter = "1234"
+# }
+
+################################################################################
+# Network
+################################################################################
+
+# Must be a /16: /19 private subnets and /24 public and intra subnets are
+# carved out of it.
+# vpc_cidr = "10.0.0.0/16"
+
+# Availability zones to use: 2 or 3.
+# az_count = 3
+
+# AZ IDs (not names) to skip. use1-az3 cannot host EKS control-plane ENIs.
+# IDs that do not exist in the chosen region are simply ignored.
+# excluded_az_ids = ["use1-az3"]
+
+# One NAT gateway per AZ instead of one shared gateway: removes the single
+# point of failure for egress, at about $33/month per additional gateway.
+# one_nat_gateway_per_az = false
+
+################################################################################
+# Cluster access
+################################################################################
+
+# CIDRs allowed to reach the public API endpoint. Restrict it for anything
+# long-lived, e.g. ["203.0.113.10/32"]; whatever runs Terraform must be inside.
+# cluster_endpoint_public_access_cidrs = ["0.0.0.0/0"]
+
+# Grant cluster-admin to the identity running Terraform. Set false when CI
+# applies, and list admins explicitly instead (see docs/ci-cd.md).
+# enable_cluster_creator_admin_permissions = true
+
+# IAM role or user ARNs (not assumed-role session ARNs) granted
+# AmazonEKSClusterAdminPolicy. They also administer the cluster's KMS key;
+# when the list is empty, the identity running Terraform does. Do not list the
+# Terraform caller while creator permissions are on. Example (default: []):
+# cluster_admin_principal_arns = ["arn:aws:iam::123456789012:role/platform-admin"]
+
+# IAM role or user ARNs granted AmazonEKSAdminViewPolicy in kube-system, where
+# every Helm release lives (read-only, including Secrets, which the Helm
+# provider reads during plan). Example (default: []):
+# cluster_readonly_principal_arns = ["arn:aws:iam::123456789012:role/platform-readonly"]
+
+################################################################################
+# Versions
+################################################################################
+
+# EKS version. Upgrade one minor version at a time, after checking that
+# karpenter_version supports the new version and that bottlerocket_version
+# ships its aws-k8s-<version> variant (see docs/operations.md).
+# kubernetes_version = "1.37"
+
+# Karpenter chart version, used for both karpenter-crd and karpenter.
+# karpenter_version = "1.15.4"
+
+# Bottlerocket release for Karpenter nodes. Bumping it replaces the nodes
+# gradually (drift), at most 10% of a pool at a time. It must ship the
+# aws-k8s-<kubernetes_version> variant, or Karpenter launches no nodes: bump
+# it before, or together with, kubernetes_version.
+# bottlerocket_version = "v1.71.0"
+
+################################################################################
+# Capacity
+################################################################################
+
+# Graviton instance types for the system node group (Karpenter, CoreDNS).
+# system_node_instance_types = ["m7g.large"]
+
+# System nodes: at least 2, so the two Karpenter replicas run on different nodes.
+# system_node_count = 2
+
+# Maximum vCPUs each Karpenter node pool (x86, graviton) may provision.
+# nodepool_cpu_limit = 100
+
+# Maximum memory each Karpenter node pool may provision: a whole number of Gi
+# or Ti, e.g. "1Ti".
+# nodepool_memory_limit = "400Gi"
+
+################################################################################
+# Logging
+################################################################################
+
+# Retention for the EKS control-plane and VPC flow log groups, in days.
+# log_retention_days = 30

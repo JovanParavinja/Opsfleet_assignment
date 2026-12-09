@@ -1,0 +1,209 @@
+# Every static check and offline test of the Terraform POC. Needs no cloud
+# credentials.
+#
+# Written for the repository root (.github/workflows/). It is kept under
+# terraform/.github/ only because the submission allows no other top-level
+# folder; move the folder to the root to activate it (see docs/ci-cd.md).
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - terraform/**
+      - .github/workflows/**
+  push:
+    branches: [main]
+    paths:
+      - terraform/**
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: terraform
+
+env:
+  TERRAFORM_VERSION: 1.17.3
+  TFLINT_VERSION: v0.66.0
+  HELM_VERSION: v4.3.3
+  KIND_VERSION: v0.33.0
+  CHECKOV_IMAGE: bridgecrew/checkov:3.4.14
+  HELM_UNITTEST_IMAGE: helmunittest/helm-unittest:4.3.0-1.3.0
+  SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0
+  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12
+  GITLEAKS_IMAGE: zricethezav/gitleaks:v8.30.1
+
+jobs:
+  terraform:
+    name: Terraform fmt, validate, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Format
+        run: terraform fmt -check -recursive -diff
+      - name: Root stack (validate, test with mocked providers)
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
+      - name: Bootstrap stack (validate, test with mocked providers)
+        working-directory: terraform/bootstrap
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
+
+  tflint:
+    name: TFLint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+          cache: true
+          tflint_config_path: terraform/.tflint.hcl
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      # tflint also evaluates the registry modules (call_module_type = "all"),
+      # so they must be downloaded first. bootstrap/ calls no modules.
+      - name: Download modules
+        run: terraform init -backend=false -input=false
+      # An absolute --config applies the root config (and its AWS ruleset) to
+      # every module directory; with --recursive tflint otherwise looks for a
+      # config in each directory.
+      - name: Install plugins
+        run: tflint --init --config="$PWD/.tflint.hcl"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Lint
+        run: tflint --recursive --config="$PWD/.tflint.hcl" --format=compact
+
+  checkov:
+    name: Checkov
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+      actions: read # upload-sarif reads the run's status in private repositories
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Render the node-pool chart
+        run: make render
+      - name: Scan Terraform and Kubernetes manifests
+        run: >-
+          docker run --rm -v "$PWD:/tf" -w /tf "$CHECKOV_IMAGE"
+          --config-file .checkov.yaml
+          --output cli --output sarif --output-file-path console,checkov.sarif
+      # Checkov reports paths relative to terraform/; code scanning expects
+      # repository-relative paths.
+      - name: Make SARIF paths repository-relative
+        if: ${{ !cancelled() && hashFiles('terraform/checkov.sarif') != '' }}
+        run: >-
+          jq '(.runs[].results[]?.locations[]?.physicalLocation.artifactLocation.uri)
+          |= "terraform/" + ltrimstr("/")' checkov.sarif > checkov-repo.sarif
+      # Only feeds the Security tab: the scan step above already fails the job
+      # on findings. A private repository without GitHub Code Security rejects
+      # the upload, and that must not fail CI.
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: ${{ !cancelled() && hashFiles('terraform/checkov-repo.sarif') != '' }}
+        continue-on-error: true
+        with:
+          sarif_file: terraform/checkov-repo.sarif
+          category: checkov
+
+  helm:
+    name: Node-pool chart and Kubernetes manifests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Lint
+        run: >-
+          helm lint --strict charts/karpenter-nodepools
+          --set clusterName=eks-karpenter-poc
+          --set nodeRoleName=eks-karpenter-poc-karpenter-node
+          --set amiAlias=bottlerocket@v1.71.0
+      - name: Unit tests (helm-unittest)
+        run: docker run --rm -v "$PWD:/apps" "$HELM_UNITTEST_IMAGE" charts/karpenter-nodepools
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: ${{ env.KIND_VERSION }}
+          install_only: true
+      - name: Validate against the Karpenter CRDs on kind
+        run: bash scripts/validate-manifests.sh
+
+  scripts:
+    name: Shell scripts and Makefile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ShellCheck
+        run: docker run --rm -v "$PWD:/mnt" -w /mnt "$SHELLCHECK_IMAGE" scripts/*.sh scripts/tests/*.sh
+      - name: Script and Makefile tests (stubbed tools, no AWS)
+        run: bash scripts/tests/run.sh
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint workflows
+        working-directory: .
+        run: |
+          shopt -s nullglob
+          files=(terraform/.github/workflows/*.yml .github/workflows/*.yml)
+          docker run --rm -v "$PWD:/repo" -w /repo "$ACTIONLINT_IMAGE" -color "${files[@]}"
+
+  gitleaks:
+    name: Secret scan (full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks
+        working-directory: .
+        run: |
+          config=()
+          if [[ -f terraform/.gitleaks.toml ]]; then
+            config=(--config /repo/terraform/.gitleaks.toml)
+          fi
+          docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" git --no-banner --redact --verbose "${config[@]}" /repo

@@ -1,0 +1,43 @@
+{{- $clusterName := required "clusterName is required" .Values.clusterName -}}
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: {{ include "karpenter-nodepools.nodeClassName" . }}
+  labels:
+    {{- include "karpenter-nodepools.labels" . | nindent 4 }}
+spec:
+  role: {{ required "nodeRoleName is required" .Values.nodeRoleName | quote }}
+  amiSelectorTerms:
+    - alias: {{ required "amiAlias is required" .Values.amiAlias | quote }}
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: {{ $clusterName | quote }}
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: {{ $clusterName | quote }}
+  # IMDSv2 only, unreachable from pods: workloads get AWS credentials from
+  # EKS Pod Identity, never from the node role.
+  metadataOptions:
+    httpEndpoint: enabled
+    httpProtocolIPv6: disabled
+    httpPutResponseHopLimit: 1
+    httpTokens: required
+  blockDeviceMappings:
+    # Bottlerocket OS volume.
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: {{ .Values.volumes.osSize }}
+        volumeType: gp3
+        encrypted: true
+        deleteOnTermination: true
+    # Bottlerocket data volume: container images and ephemeral storage.
+    - deviceName: /dev/xvdb
+      ebs:
+        volumeSize: {{ .Values.volumes.dataSize }}
+        volumeType: gp3
+        encrypted: true
+        deleteOnTermination: true
+  {{- with .Values.tags }}
+  tags:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}

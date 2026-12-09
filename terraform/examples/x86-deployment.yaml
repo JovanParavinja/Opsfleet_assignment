@@ -1,0 +1,70 @@
+# Run on x86 (amd64): the nodeSelector below is all it takes. Karpenter
+# launches a node from the "x86" NodePool (Spot first, on-demand fallback).
+# Pods without an arch selector land on x86 as well, the safe default for
+# amd64-only images: Karpenter prefers the x86 pool for new nodes (weight), and
+# the Graviton taint keeps them off existing Graviton nodes.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-x86
+  namespace: demo
+  labels:
+    app.kubernetes.io/name: demo-x86
+    app.kubernetes.io/part-of: demo
+  annotations:
+    # Checkov: the demo container only prints its architecture and sleeps. It
+    # serves no traffic, so there is nothing for a probe to check.
+    checkov.io/skip1: CKV_K8S_8=Demo container serves no traffic, nothing to probe
+    checkov.io/skip2: CKV_K8S_9=Demo container serves no traffic, nothing to probe
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo-x86
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-x86
+        app.kubernetes.io/part-of: demo
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        # Uncomment to require on-demand capacity instead of Spot:
+        # karpenter.sh/capacity-type: on-demand
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          # Multi-arch image index, pinned by digest.
+          image: public.ecr.aws/docker/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command: ["sh", "-c"]
+          # Prints e.g. "arch=x86_64 node=ip-10-0-12-34.ec2.internal" once, then
+          # idles. Capacity type is a node label:
+          #   kubectl get node <node> -L karpenter.sh/capacity-type
+          args:
+            - |
+              echo "arch=$(uname -m) node=${NODE_NAME}"
+              trap 'exit 0' TERM
+              sleep infinity & wait
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

@@ -1,0 +1,45 @@
+# Checkov configuration. Run from terraform/ after rendering the node-pool
+# chart (`make render` writes karpenter-nodepools.rendered.yaml):
+#
+#   checkov --config-file .checkov.yaml
+#
+# `make security` and the CI checkov job run exactly this.
+#
+# What is scanned (directory "."):
+#   terraform   root stack and bootstrap/, including the registry modules (VPC,
+#               EKS, Karpenter) evaluated with the values this repo passes in.
+#   kubernetes  examples/ and the rendered node-pool chart. The chart sources
+#               under charts/ are Go templates, not YAML, so they are skipped.
+#
+# Findings are suppressed next to the resource they concern, each with its
+# reason: `#checkov:skip=<ID>:<reason>` in .tf files (inside a module block it
+# covers the resources the module creates) and `checkov.io/skip<n>` annotations
+# in Kubernetes manifests. Only checks that apply to the whole repository are
+# skipped here.
+
+directory:
+  - .
+framework:
+  - terraform
+  - kubernetes
+
+# Evaluate what the registry modules create (EKS endpoint, logging, encryption,
+# security groups), not just the module calls. Checkov downloads the modules
+# into .external_modules/ (git-ignored); it does not read .terraform/.
+download-external-modules: true
+
+# The chart templates are not valid YAML until rendered; the rendered output
+# is scanned instead.
+skip-path:
+  - charts/
+
+skip-check:
+  # CKV_TF_1 wants module sources pinned to a git commit hash. Every module
+  # here comes from the Terraform Registry, where a source cannot carry a
+  # commit hash; each is pinned to an exact version instead
+  # (terraform-aws-modules/vpc 6.9.0 and terraform-aws-modules/eks 21.30.2 in
+  # this repo, and the kms module that the EKS module pins itself).
+  - CKV_TF_1
+
+compact: true
+quiet: true

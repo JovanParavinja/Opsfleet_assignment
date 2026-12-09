@@ -1,0 +1,283 @@
+suite: NodePool
+templates:
+  - templates/nodepool.yaml
+set:
+  clusterName: c
+  nodeRoleName: r
+  amiAlias: bottlerocket@v1.71.0
+tests:
+  - it: renders_two_pools
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: NodePool
+      - isAPIVersion:
+          of: karpenter.sh/v1
+      - equal:
+          path: spec.template.spec.nodeClassRef
+          value:
+            group: karpenter.k8s.aws
+            kind: EC2NodeClass
+            name: default
+
+  - it: x86_pool_is_amd64_spot_and_on_demand
+    documentSelector:
+      path: metadata.name
+      value: x86
+    asserts:
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: kubernetes.io/arch
+            operator: In
+            values: [amd64]
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: karpenter.sh/capacity-type
+            operator: In
+            values: [spot, on-demand]
+
+  - it: graviton_pool_is_arm64_spot_and_on_demand
+    documentSelector:
+      path: metadata.name
+      value: graviton
+    asserts:
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: kubernetes.io/arch
+            operator: In
+            values: [arm64]
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: karpenter.sh/capacity-type
+            operator: In
+            values: [spot, on-demand]
+
+  - it: x86_outweighs_graviton
+    asserts:
+      - equal:
+          path: spec.weight
+          value: 50
+        documentSelector:
+          path: metadata.name
+          value: x86
+      - equal:
+          path: spec.weight
+          value: 10
+        documentSelector:
+          path: metadata.name
+          value: graviton
+      - notExists:
+          path: spec.template.spec.startupTaints
+
+  # Weight only picks the pool for new nodes. The taint keeps pods that do not
+  # tolerate it off Graviton nodes that already exist, so x86 stays the default.
+  - it: graviton_pool_is_tainted_x86_is_not
+    asserts:
+      - equal:
+          path: spec.template.spec.taints
+          value:
+            - key: arch
+              value: arm64
+              effect: NoSchedule
+        documentSelector:
+          path: metadata.name
+          value: graviton
+      - notExists:
+          path: spec.template.spec.taints
+        documentSelector:
+          path: metadata.name
+          value: x86
+
+  - it: taints_are_set_per_pool
+    set:
+      nodePools:
+        x86:
+          taints:
+            - key: dedicated
+              effect: NoExecute
+        graviton:
+          taints: []
+    asserts:
+      - equal:
+          path: spec.template.spec.taints
+          value:
+            - key: dedicated
+              effect: NoExecute
+        documentSelector:
+          path: metadata.name
+          value: x86
+      - notExists:
+          path: spec.template.spec.taints
+        documentSelector:
+          path: metadata.name
+          value: graviton
+
+  - it: linux_only_with_diverse_instance_requirements
+    asserts:
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: kubernetes.io/os
+            operator: In
+            values: [linux]
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: karpenter.k8s.aws/instance-category
+            operator: In
+            values: [c, m, r]
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: karpenter.k8s.aws/instance-cpu
+            operator: In
+            values: ["2", "4", "8", "16"]
+
+  - it: generation_gt_5
+    asserts:
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: karpenter.k8s.aws/instance-generation
+            operator: Gt
+            values: ["5"]
+
+  - it: requirement_values_rendered_as_strings
+    set:
+      instanceCpu: [4, 8]
+      minInstanceGeneration: 7
+    asserts:
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: karpenter.k8s.aws/instance-cpu
+            operator: In
+            values: ["4", "8"]
+      - contains:
+          path: spec.template.spec.requirements
+          content:
+            key: karpenter.k8s.aws/instance-generation
+            operator: Gt
+            values: ["6"]
+
+  - it: budget_10_percent
+    asserts:
+      - equal:
+          path: spec.disruption.budgets
+          value:
+            - nodes: "10%"
+
+  - it: consolidation_when_empty_or_underutilized
+    asserts:
+      - equal:
+          path: spec.disruption.consolidationPolicy
+          value: WhenEmptyOrUnderutilized
+      - equal:
+          path: spec.disruption.consolidateAfter
+          value: 1m
+
+  - it: nodes_expire_for_regular_rotation
+    asserts:
+      - equal:
+          path: spec.template.spec.expireAfter
+          value: 720h
+
+  - it: cpu_limit_per_pool
+    set:
+      nodePools:
+        x86:
+          cpuLimit: 64
+    asserts:
+      - equal:
+          path: spec.limits.cpu
+          value: 64
+        documentSelector:
+          path: metadata.name
+          value: x86
+      - equal:
+          path: spec.limits.cpu
+          value: 100
+        documentSelector:
+          path: metadata.name
+          value: graviton
+
+  - it: memory_limit_per_pool
+    set:
+      nodePools:
+        x86:
+          memoryLimit: 200Gi
+    asserts:
+      - equal:
+          path: spec.limits.memory
+          value: 200Gi
+        documentSelector:
+          path: metadata.name
+          value: x86
+      - equal:
+          path: spec.limits.memory
+          value: 400Gi
+        documentSelector:
+          path: metadata.name
+          value: graviton
+
+  - it: fails_without_memory_limit
+    set:
+      nodePools:
+        x86:
+          memoryLimit: null
+    asserts:
+      - failedTemplate:
+          errorPattern: nodePools.x86.memoryLimit is required
+
+  - it: termination_grace_period_bounds_draining
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriod
+          value: 24h
+
+  - it: termination_grace_period_overridable
+    set:
+      terminationGracePeriod: 48h
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriod
+          value: 48h
+
+  # On the NodePool itself, never on spec.template: template changes make
+  # Karpenter replace every node (drift).
+  - it: chart_checksum_annotation
+    set:
+      chartChecksum: 0123456789abcdef0123456789abcdef01234567
+    asserts:
+      - equal:
+          path: metadata.annotations["karpenter-nodepools/chart-checksum"]
+          value: 0123456789abcdef0123456789abcdef01234567
+      - notExists:
+          path: spec.template.metadata
+
+  - it: no_annotations_without_chart_checksum
+    asserts:
+      - notExists:
+          path: metadata.annotations
+
+  - it: renders_one_pool_per_entry
+    set:
+      nodePools:
+        graviton: null
+        x86: null
+        batch:
+          arch: arm64
+          weight: 5
+          cpuLimit: 10
+          memoryLimit: 40Gi
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: batch

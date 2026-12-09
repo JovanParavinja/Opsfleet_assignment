@@ -1,0 +1,103 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "karpenter-nodepools values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["clusterName", "nodeRoleName", "amiAlias"],
+  "properties": {
+    "clusterName": {
+      "description": "EKS cluster name; subnets and security groups are discovered by the karpenter.sh/discovery tag with this value.",
+      "type": "string"
+    },
+    "nodeRoleName": {
+      "description": "IAM role name for Karpenter-launched nodes.",
+      "type": "string"
+    },
+    "amiAlias": {
+      "description": "Pinned EKS-optimized AMI alias, e.g. bottlerocket@v1.71.0.",
+      "type": "string"
+    },
+    "tags": {
+      "description": "Extra tags for every EC2 resource Karpenter launches.",
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "chartChecksum": {
+      "description": "Hash of the chart sources, set by Terraform; rendered as a NodePool annotation.",
+      "type": "string"
+    },
+    "capacityTypes": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "enum": ["spot", "on-demand", "reserved"] }
+    },
+    "instanceCategories": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string" }
+    },
+    "minInstanceGeneration": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "instanceCpu": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": ["string", "integer"] }
+    },
+    "expireAfter": {
+      "description": "Node lifetime, e.g. 720h, or Never.",
+      "type": "string"
+    },
+    "terminationGracePeriod": {
+      "description": "Longest a node may take to drain before blocking pods are deleted, e.g. 24h.",
+      "type": "string"
+    },
+    "disruption": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "consolidationPolicy": { "type": "string", "enum": ["WhenEmpty", "WhenEmptyOrUnderutilized"] },
+        "consolidateAfter": { "type": "string" },
+        "budgetNodes": { "type": "string" }
+      }
+    },
+    "volumes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "osSize": { "type": "string" },
+        "dataSize": { "type": "string" }
+      }
+    },
+    "nodePools": {
+      "description": "One NodePool per entry; the key is the NodePool name.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "arch": { "type": "string", "enum": ["amd64", "arm64"] },
+          "weight": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "taints": {
+            "description": "Taints on every node of the pool; only pods that tolerate them run there.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "effect"],
+              "properties": {
+                "key": { "type": "string", "minLength": 1 },
+                "value": { "type": "string" },
+                "effect": { "type": "string", "enum": ["NoSchedule", "PreferNoSchedule", "NoExecute"] }
+              }
+            }
+          },
+          "cpuLimit": { "type": ["integer", "string"] },
+          "memoryLimit": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: karpenter-nodepools
+description: Karpenter EC2NodeClass and NodePools for x86 and Graviton nodes (Spot-first, on-demand fallback).
+type: application
+version: 0.3.0
+appVersion: "1.15.4"

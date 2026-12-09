@@ -1,0 +1,114 @@
+suite: EC2NodeClass
+templates:
+  - templates/ec2nodeclass.yaml
+set:
+  clusterName: c
+  nodeRoleName: r
+  amiAlias: bottlerocket@v1.71.0
+tests:
+  - it: renders_a_single_default_node_class
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: EC2NodeClass
+      - isAPIVersion:
+          of: karpenter.k8s.aws/v1
+      - equal:
+          path: metadata.name
+          value: default
+      - equal:
+          path: spec.role
+          value: r
+
+  - it: uses_pinned_bottlerocket_alias
+    asserts:
+      - equal:
+          path: spec.amiSelectorTerms
+          value:
+            - alias: bottlerocket@v1.71.0
+
+  - it: imdsv2_required_hop_limit_1
+    asserts:
+      - equal:
+          path: spec.metadataOptions
+          value:
+            httpEndpoint: enabled
+            httpProtocolIPv6: disabled
+            httpPutResponseHopLimit: 1
+            httpTokens: required
+
+  - it: volumes_encrypted_gp3
+    asserts:
+      - lengthEqual:
+          path: spec.blockDeviceMappings
+          count: 2
+      - equal:
+          path: spec.blockDeviceMappings[0]
+          value:
+            deviceName: /dev/xvda
+            ebs:
+              volumeSize: 4Gi
+              volumeType: gp3
+              encrypted: true
+              deleteOnTermination: true
+      - equal:
+          path: spec.blockDeviceMappings[1]
+          value:
+            deviceName: /dev/xvdb
+            ebs:
+              volumeSize: 30Gi
+              volumeType: gp3
+              encrypted: true
+              deleteOnTermination: true
+
+  - it: discovery_selectors_use_cluster_name
+    asserts:
+      - equal:
+          path: spec.subnetSelectorTerms
+          value:
+            - tags:
+                karpenter.sh/discovery: c
+      - equal:
+          path: spec.securityGroupSelectorTerms
+          value:
+            - tags:
+                karpenter.sh/discovery: c
+
+  - it: tags_are_propagated
+    set:
+      tags:
+        Project: eks-karpenter-poc
+        ManagedBy: terraform
+    asserts:
+      - equal:
+          path: spec.tags
+          value:
+            Project: eks-karpenter-poc
+            ManagedBy: terraform
+
+  - it: tags_omitted_when_empty
+    asserts:
+      - notExists:
+          path: spec.tags
+
+  - it: fails_without_cluster_name
+    set:
+      clusterName: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: clusterName is required
+
+  - it: fails_without_node_role_name
+    set:
+      nodeRoleName: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: nodeRoleName is required
+
+  - it: fails_without_ami_alias
+    set:
+      amiAlias: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: amiAlias is required
