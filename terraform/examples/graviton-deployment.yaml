@@ -1,0 +1,74 @@
+# Run on Graviton (arm64): the nodeSelector and the toleration below are all it
+# takes. Karpenter launches a node from the "graviton" NodePool (Spot first,
+# on-demand fallback). The image must have an arm64 variant (a multi-arch image).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-graviton
+  namespace: demo
+  labels:
+    app.kubernetes.io/name: demo-graviton
+    app.kubernetes.io/part-of: demo
+  annotations:
+    # Checkov: the demo container only prints its architecture and sleeps. It
+    # serves no traffic, so there is nothing for a probe to check.
+    checkov.io/skip1: CKV_K8S_8=Demo container serves no traffic, nothing to probe
+    checkov.io/skip2: CKV_K8S_9=Demo container serves no traffic, nothing to probe
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo-graviton
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-graviton
+        app.kubernetes.io/part-of: demo
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: arm64
+        # Uncomment to require on-demand capacity instead of Spot:
+        # karpenter.sh/capacity-type: on-demand
+      # Graviton nodes are tainted arch=arm64:NoSchedule; only pods that tolerate it run there.
+      tolerations:
+        - key: arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          # Multi-arch image index, pinned by digest.
+          image: public.ecr.aws/docker/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command: ["sh", "-c"]
+          # Prints e.g. "arch=aarch64 node=ip-10-0-45-67.ec2.internal" once, then
+          # idles. Capacity type is a node label:
+          #   kubectl get node <node> -L karpenter.sh/capacity-type
+          args:
+            - |
+              echo "arch=$(uname -m) node=${NODE_NAME}"
+              trap 'exit 0' TERM
+              sleep infinity & wait
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

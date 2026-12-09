@@ -1,0 +1,63 @@
+{{- range $name, $pool := .Values.nodePools }}
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "karpenter-nodepools.labels" $ | nindent 4 }}
+  {{- with $.Values.chartChecksum }}
+  # Changes with every edit of the chart, so the edit reaches the cluster as a
+  # Helm upgrade. Kept off spec.template: a change there makes Karpenter
+  # replace every node of the pool (drift).
+  annotations:
+    karpenter-nodepools/chart-checksum: {{ . | quote }}
+  {{- end }}
+spec:
+  weight: {{ required (printf "nodePools.%s.weight is required" $name) $pool.weight }}
+  # Cost guardrail: Karpenter stops launching nodes for this pool beyond this.
+  limits:
+    cpu: {{ required (printf "nodePools.%s.cpuLimit is required" $name) $pool.cpuLimit }}
+    memory: {{ required (printf "nodePools.%s.memoryLimit is required" $name) $pool.memoryLimit | quote }}
+  template:
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: {{ include "karpenter-nodepools.nodeClassName" $ }}
+      {{- with $pool.taints }}
+      # Only pods that tolerate these taints run on the pool's nodes.
+      taints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      expireAfter: {{ $.Values.expireAfter }}
+      # Upper bound on draining a node Karpenter is removing: pods that still
+      # block eviction (PodDisruptionBudgets, karpenter.sh/do-not-disrupt) are
+      # deleted after this long, so expiry and drift always complete.
+      terminationGracePeriod: {{ $.Values.terminationGracePeriod }}
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: [{{ required (printf "nodePools.%s.arch is required" $name) $pool.arch | quote }}]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        # Spot first; on-demand only when no Spot capacity is available.
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: {{ include "karpenter-nodepools.stringList" $.Values.capacityTypes }}
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: {{ include "karpenter-nodepools.stringList" $.Values.instanceCategories }}
+        - key: karpenter.k8s.aws/instance-generation
+          operator: Gt
+          values: [{{ sub (int $.Values.minInstanceGeneration) 1 | quote }}]
+        - key: karpenter.k8s.aws/instance-cpu
+          operator: In
+          values: {{ include "karpenter-nodepools.stringList" $.Values.instanceCpu }}
+  disruption:
+    consolidationPolicy: {{ $.Values.disruption.consolidationPolicy }}
+    consolidateAfter: {{ $.Values.disruption.consolidateAfter }}
+    budgets:
+      - nodes: {{ $.Values.disruption.budgetNodes | quote }}
+{{- end }}

@@ -1,0 +1,112 @@
+suite: values.schema.json
+templates:
+  - templates/nodepool.yaml
+set:
+  clusterName: c
+  nodeRoleName: r
+  amiAlias: bottlerocket@v1.71.0
+tests:
+  - it: accepts_the_values_terraform_passes
+    set:
+      tags:
+        Project: eks-karpenter-poc
+      capacityTypes: [spot, on-demand]
+      chartChecksum: 0123456789abcdef0123456789abcdef01234567
+      nodePools:
+        x86:
+          arch: amd64
+          weight: 50
+          taints: []
+          cpuLimit: 100
+          memoryLimit: 400Gi
+        graviton:
+          arch: arm64
+          weight: 10
+          taints:
+            - key: arch
+              value: arm64
+              effect: NoSchedule
+          cpuLimit: 100
+          memoryLimit: 400Gi
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  # A misspelt or unsupported key must fail loudly instead of being ignored.
+  - it: rejects_unknown_top_level_key
+    set:
+      capacityType: spot
+    asserts:
+      - failedTemplate:
+          errorPattern: "additional properties 'capacityType' not allowed"
+
+  - it: rejects_unknown_node_pool_key
+    set:
+      nodePools:
+        x86:
+          capacityType: spot
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/nodePools/x86': additional properties 'capacityType' not allowed"
+
+  - it: rejects_unknown_arch
+    set:
+      nodePools:
+        x86:
+          arch: x86_64
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/nodePools/x86/arch': value must be one of"
+
+  - it: rejects_wrong_type
+    set:
+      nodePools:
+        x86:
+          weight: high
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/nodePools/x86/weight': got string, want integer"
+
+  - it: rejects_unknown_taint_effect
+    set:
+      nodePools:
+        graviton:
+          taints:
+            - key: arch
+              value: arm64
+              effect: NoScheduled
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/nodePools/graviton/taints/0/effect': value must be one of"
+
+  - it: rejects_taint_without_key
+    set:
+      nodePools:
+        graviton:
+          taints:
+            - value: arm64
+              effect: NoSchedule
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/nodePools/graviton/taints/0': missing property 'key'"
+
+  # A toleration pasted where a taint belongs (operator) must not be ignored.
+  - it: rejects_unknown_taint_field
+    set:
+      nodePools:
+        graviton:
+          taints:
+            - key: arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/nodePools/graviton/taints/0': additional properties 'operator' not allowed"
+
+  - it: requires_cluster_name
+    set:
+      clusterName: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "missing property 'clusterName'"

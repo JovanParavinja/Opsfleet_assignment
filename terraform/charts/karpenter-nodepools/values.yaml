@@ -1,0 +1,75 @@
+# Values contract with Terraform: karpenter.tf (local.nodepool_values) sets only
+# clusterName, nodeRoleName, amiAlias, tags, chartChecksum, capacityTypes and
+# nodePools.<name>.{arch,weight,taints,cpuLimit,memoryLimit}. Everything else
+# (instance shapes, expiry, disruption, volume sizes) uses the defaults below.
+# values.schema.json rejects unknown keys and wrong types; keep it, this file
+# and karpenter.tf in sync.
+
+# Required. EKS cluster name; subnets and the node security group are
+# discovered by their tag karpenter.sh/discovery=<clusterName>.
+clusterName: ""
+# Required. IAM role for Karpenter-launched nodes.
+nodeRoleName: ""
+# Required. Pinned EKS-optimized AMI alias, e.g. bottlerocket@v1.71.0.
+# Bumping it makes Karpenter drift and replace nodes within the disruption budget.
+amiAlias: ""
+# Extra tags for every EC2 resource Karpenter launches.
+tags: {}
+# Hash of the chart sources, set by Terraform and rendered as a NodePool
+# annotation, so any chart edit changes the release and triggers an upgrade.
+chartChecksum: ""
+
+# Karpenter launches Spot when it can and falls back to on-demand when no Spot
+# capacity is available.
+capacityTypes: [spot, on-demand]
+# Wide instance diversity keeps Spot interruptions and capacity errors rare.
+instanceCategories: [c, m, r]
+# Rendered as karpenter.k8s.aws/instance-generation Gt (minInstanceGeneration - 1).
+minInstanceGeneration: 6
+instanceCpu: ["2", "4", "8", "16"]
+
+# Nodes are replaced after this long, so they never run stale for months.
+# Expiry is forceful: the disruption budget does not hold it back. Only
+# PodDisruptionBudgets and terminationGracePeriod bound the drain.
+expireAfter: 720h
+# Longest Karpenter waits for a node to drain before it deletes the pods that
+# still block eviction (PodDisruptionBudgets, karpenter.sh/do-not-disrupt).
+terminationGracePeriod: 24h
+disruption:
+  consolidationPolicy: WhenEmptyOrUnderutilized
+  consolidateAfter: 1m
+  # Upper bound on the nodes of one pool that Karpenter disrupts voluntarily
+  # (consolidation, drift) at the same time. Expiry and interruptions are not
+  # held back by it.
+  budgetNodes: "10%"
+
+# Bottlerocket: small OS volume (/dev/xvda) plus a data volume for container
+# images and ephemeral storage (/dev/xvdb).
+volumes:
+  osSize: 4Gi
+  dataSize: 30Gi
+
+# One NodePool per entry; the key is the NodePool name.
+# weight: when a pending pod fits several pools, Karpenter launches the new
+#   node from the pool with the highest weight.
+# taints: only pods that tolerate them run on the pool's nodes. A weight
+#   cannot keep a pod off an existing node; the graviton taint keeps pods
+#   without the toleration (amd64-only images among them) on x86, and makes
+#   Graviton opt-in. The key is not under kubernetes.io/, which is reserved for
+#   Kubernetes. Changing a pool's taints replaces its nodes (drift).
+# cpuLimit and memoryLimit cap what the pool may provision in total.
+nodePools:
+  x86:
+    arch: amd64
+    weight: 50
+    cpuLimit: 100
+    memoryLimit: 400Gi
+  graviton:
+    arch: arm64
+    weight: 10
+    taints:
+      - key: arch
+        value: arm64
+        effect: NoSchedule
+    cpuLimit: 100
+    memoryLimit: 400Gi

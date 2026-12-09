@@ -1,0 +1,80 @@
+# Multi-arch image, Graviton preferred: a *preferred* (not required) arm64
+# affinity plus the toleration for the Graviton taint. Karpenter tries the
+# "graviton" NodePool first and falls back to x86 only if it cannot launch
+# Graviton capacity. Use this for images that ship both amd64 and arm64
+# variants; Graviton is usually the cheaper option.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-multiarch
+  namespace: demo
+  labels:
+    app.kubernetes.io/name: demo-multiarch
+    app.kubernetes.io/part-of: demo
+  annotations:
+    # Checkov: the demo container only prints its architecture and sleeps. It
+    # serves no traffic, so there is nothing for a probe to check.
+    checkov.io/skip1: CKV_K8S_8=Demo container serves no traffic, nothing to probe
+    checkov.io/skip2: CKV_K8S_9=Demo container serves no traffic, nothing to probe
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo-multiarch
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo-multiarch
+        app.kubernetes.io/part-of: demo
+    spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values: ["arm64"]
+      # Graviton nodes are tainted arch=arm64:NoSchedule; without this the pods only run on x86.
+      tolerations:
+        - key: arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          # Multi-arch image index, pinned by digest.
+          image: public.ecr.aws/docker/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command: ["sh", "-c"]
+          # Prints "arch=aarch64 ..." on Graviton or "arch=x86_64 ..." after
+          # a fallback to x86, once, then idles.
+          args:
+            - |
+              echo "arch=$(uname -m) node=${NODE_NAME}"
+              trap 'exit 0' TERM
+              sleep infinity & wait
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
