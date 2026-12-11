@@ -39,7 +39,7 @@ variable "github_repository" {
 }
 
 variable "github_oidc_sub_includes_ref" {
-  description = "Set to true after setting the repository's OIDC sub claim template to include_claim_keys = [\"repo\", \"context\", \"ref\"] (see docs/ci-cd.md). The apply role then trusts only environment jobs on refs/heads/main, so the branch restriction is enforced by AWS as well as by the GitHub environment."
+  description = "Set to true after setting the repository's OIDC sub claim template to include_claim_keys = [\"repo\", \"context\", \"ref\"] (see docs/ci-cd.md). The apply role then trusts only environment jobs on refs/heads/main, so the branch restriction is enforced by AWS as well as by the GitHub environment, and the plan role's subjects gain the ref (pull requests: refs/pull/*/merge; pushes: refs/heads/main)."
   type        = bool
   default     = false
 }

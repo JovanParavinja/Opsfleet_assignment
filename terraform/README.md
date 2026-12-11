@@ -56,9 +56,12 @@ flowchart LR
 ```bash
 cd terraform
 make bootstrap   # once per account: EC2 Spot service-linked role, state bucket, backend.hcl
-make up          # terraform init + apply (about 15-20 minutes), then the kubeconfig entry
+make up          # terraform init + apply (about 15-20 minutes), the kubeconfig entry, a live check
 make demo        # optional: x86, Graviton and multi-arch workloads (see below)
 ```
+
+`make up` ends with a live check (`make verify`): unless the Karpenter controller is running
+and its EC2NodeClass and both NodePools are `Ready`, it fails and prints their status conditions.
 
 To change defaults (region, name, endpoint CIDRs, node-pool limits), copy
 [`terraform.tfvars.example`](terraform.tfvars.example) to `terraform.tfvars` first. `make`
@@ -152,8 +155,8 @@ partial destroy. Details and leftovers: [docs/operations.md](docs/operations.md#
 
 - [docs/design-decisions.md](docs/design-decisions.md): each choice and its reason, the
   trade-offs, and what was verified without AWS (no real `plan` or `apply` was run).
-- [docs/operations.md](docs/operations.md): cost, Kubernetes upgrades, teardown details and
-  leftovers, removing the bootstrap stack.
+- [docs/operations.md](docs/operations.md): cost, Kubernetes upgrades, releasing a stuck
+  state lock, teardown details and leftovers, removing the bootstrap stack.
 - [docs/ci-cd.md](docs/ci-cd.md): the workflows in `terraform/.github/workflows/` (only
   `terraform/` and `architecture/` may sit at the root) and how to activate them safely.
 - [docs/local-testing.md](docs/local-testing.md): every check, run locally without AWS.

@@ -91,27 +91,56 @@ run "oidc_enabled_creates_provider_and_scoped_roles" {
     error_message = "GitHub OIDC provider must be created when none is supplied."
   }
 
+  # Pull requests plan for review; the push to main plans again for the
+  # production approval (deploy.yml). Nothing else may assume the plan role.
   assert {
-    condition     = jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] == "repo:JovanParavinja/Opsfleet_assignment:pull_request"
-    error_message = "Plan role must trust only pull_request tokens of the repository."
-  }
-
-  assert {
-    condition     = jsondecode(aws_iam_role.github_apply[0].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] == "repo:JovanParavinja/Opsfleet_assignment:environment:production"
-    error_message = "Apply role must trust only the production environment of the repository."
-  }
-
-  assert {
-    condition     = jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:aud"] == "sts.amazonaws.com"
-    error_message = "Trust policy must pin the sts.amazonaws.com audience."
+    condition = toset([
+      for s in jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:sub"]
+      ]) == toset([
+      "repo:JovanParavinja/Opsfleet_assignment:pull_request",
+      "repo:JovanParavinja/Opsfleet_assignment:ref:refs/heads/main",
+    ])
+    error_message = "Plan role must trust exactly the repository's pull_request tokens and its jobs on refs/heads/main."
   }
 
   assert {
     condition = alltrue([
-      for role in [aws_iam_role.github_plan[0], aws_iam_role.github_apply[0]] :
-      keys(jsondecode(role.assume_role_policy).Statement[0].Condition) == ["StringEquals"]
+      for s in jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:aud"] == "sts.amazonaws.com" &&
+      s.Action == "sts:AssumeRoleWithWebIdentity" &&
+      s.Principal.Federated == aws_iam_openid_connect_provider.github[0].arn
     ])
-    error_message = "With GitHub's default sub claims both roles must match the subject exactly (StringEquals, no wildcards)."
+    error_message = "Every plan role statement must pin the sts.amazonaws.com audience and federate only through the GitHub OIDC provider."
+  }
+
+  # The push subject adds a way in; the apply role's trust must not change.
+  assert {
+    condition = jsondecode(aws_iam_role.github_apply[0].assume_role_policy) == {
+      Version = "2012-10-17"
+      Statement = [{
+        Sid       = "GitHubActionsOIDC"
+        Effect    = "Allow"
+        Principal = { Federated = aws_iam_openid_connect_provider.github[0].arn }
+        Action    = "sts:AssumeRoleWithWebIdentity"
+        Condition = {
+          StringEquals = {
+            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+            "token.actions.githubusercontent.com:sub" = "repo:JovanParavinja/Opsfleet_assignment:environment:production"
+          }
+        }
+      }]
+    }
+    error_message = "Apply role must trust only the production environment of the repository, in a single exact-match statement."
+  }
+
+  assert {
+    condition = alltrue([
+      for role in [aws_iam_role.github_plan[0], aws_iam_role.github_apply[0]] : alltrue([
+        for s in jsondecode(role.assume_role_policy).Statement : keys(s.Condition) == ["StringEquals"]
+      ])
+    ])
+    error_message = "With GitHub's default sub claims both roles must match every subject exactly (StringEquals, no wildcards)."
   }
 }
 
@@ -135,21 +164,38 @@ run "oidc_sub_includes_ref_pins_apply_to_main" {
   }
 
   assert {
-    condition     = jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement[0].Condition.StringLike["token.actions.githubusercontent.com:sub"] == "repo:JovanParavinja/Opsfleet_assignment:pull_request:ref:refs/pull/*/merge"
-    error_message = "With the ref in the sub claim, the plan role must match pull_request tokens of any pull request number."
+    condition = anytrue([
+      for s in jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement :
+      try(s.Condition.StringLike["token.actions.githubusercontent.com:sub"], null) == "repo:JovanParavinja/Opsfleet_assignment:pull_request:ref:refs/pull/*/merge" &&
+      !contains(keys(s.Condition.StringEquals), "token.actions.githubusercontent.com:sub")
+    ])
+    error_message = "With the ref in the sub claim, the plan role must match pull_request tokens of any pull request number (StringLike only, not also an exact match)."
+  }
+
+  # A push job without an environment: context is "ref:refs/heads/main" (the
+  # part of the default subject after the repository), then the ref claim.
+  assert {
+    condition = anytrue([
+      for s in jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement :
+      try(s.Condition.StringEquals["token.actions.githubusercontent.com:sub"], null) == "repo:JovanParavinja/Opsfleet_assignment:ref:refs/heads/main:ref:refs/heads/main" &&
+      !can(s.Condition.StringLike)
+    ])
+    error_message = "With the ref in the sub claim, the plan role must trust jobs on main by an exact match (StringEquals)."
   }
 
   assert {
-    condition     = !contains(keys(jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement[0].Condition.StringEquals), "token.actions.githubusercontent.com:sub")
-    error_message = "The plan role's wildcard subject must not also be required as an exact match."
+    condition     = length(jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement) == 2
+    error_message = "The plan role must trust pull requests and main, nothing else."
   }
 
   assert {
     condition = alltrue([
-      for role in [aws_iam_role.github_plan[0], aws_iam_role.github_apply[0]] :
-      jsondecode(role.assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:aud"] == "sts.amazonaws.com"
+      for role in [aws_iam_role.github_plan[0], aws_iam_role.github_apply[0]] : alltrue([
+        for s in jsondecode(role.assume_role_policy).Statement :
+        s.Condition.StringEquals["token.actions.githubusercontent.com:aud"] == "sts.amazonaws.com"
+      ])
     ])
-    error_message = "Both trust policies must still pin the sts.amazonaws.com audience."
+    error_message = "Every statement of both trust policies must still pin the sts.amazonaws.com audience."
   }
 }
 
@@ -167,8 +213,41 @@ run "oidc_accepts_immutable_repository_subject" {
   }
 
   assert {
-    condition     = jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] == "repo:octo-org@123456/octo-repo@456789:pull_request"
-    error_message = "The plan role must trust the immutable subject as given."
+    condition = toset([
+      for s in jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement :
+      s.Condition.StringEquals["token.actions.githubusercontent.com:sub"]
+      ]) == toset([
+      "repo:octo-org@123456/octo-repo@456789:pull_request",
+      "repo:octo-org@123456/octo-repo@456789:ref:refs/heads/main",
+    ])
+    error_message = "The plan role must trust the immutable subject as given, for pull requests and for main."
+  }
+}
+
+run "oidc_immutable_subject_with_ref" {
+  variables {
+    enable_github_oidc           = true
+    github_repository            = "octo-org@123456/octo-repo@456789"
+    github_oidc_sub_includes_ref = true
+  }
+
+  assert {
+    condition = toset(flatten([
+      for s in jsondecode(aws_iam_role.github_plan[0].assume_role_policy).Statement : [
+        for match in ["StringEquals", "StringLike"] :
+        s.Condition[match]["token.actions.githubusercontent.com:sub"]
+        if can(s.Condition[match]["token.actions.githubusercontent.com:sub"])
+      ]
+      ])) == toset([
+      "repo:octo-org@123456/octo-repo@456789:pull_request:ref:refs/pull/*/merge",
+      "repo:octo-org@123456/octo-repo@456789:ref:refs/heads/main:ref:refs/heads/main",
+    ])
+    error_message = "With the ref in the sub claim, the plan role must trust the immutable subject's pull requests and main."
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role.github_apply[0].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] == "repo:octo-org@123456/octo-repo@456789:environment:production:ref:refs/heads/main"
+    error_message = "The apply role must trust the immutable subject's production environment on main."
   }
 }
 
@@ -230,7 +309,7 @@ run "plan_role_cannot_read_other_s3_objects" {
 
 # ReadOnlyAccess also reads data, not only configuration. Planning this stack
 # needs none of these reads; the only SSM parameter it reads is a public
-# /aws/service/ one (the latest Bottlerocket release for the system nodes).
+# /aws/service/ one (the pinned Bottlerocket release for the system nodes).
 run "plan_role_cannot_read_data" {
   variables {
     enable_github_oidc = true

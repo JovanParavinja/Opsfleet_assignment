@@ -8,43 +8,56 @@ locals {
   create_github_oidc_provider = var.enable_github_oidc && var.github_oidc_provider_arn == null
   github_oidc_provider_arn    = local.create_github_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : var.github_oidc_provider_arn
 
-  # The `sub` claim each role trusts: plan for pull requests, apply for jobs in
-  # the GitHub environment. GitHub's default claim for an environment job names
-  # no branch, so AWS cannot tell main from any other branch: the environment's
-  # deployment-branch rule (main only) is what keeps other branches out, and
-  # docs/ci-cd.md makes it mandatory. With github_oidc_sub_includes_ref the
-  # repository's sub template adds the ref ("repo", "context", "ref"), and the
-  # apply role then trusts only jobs on main. Pull request numbers vary, so the
-  # plan subject then needs a wildcard.
+  # The `sub` claims each role trusts, one statement each. Plan: pull requests
+  # (the plan reviewed on the PR) and jobs on main that reference no
+  # environment (deploy.yml plans the push to main; the apply must reproduce
+  # that plan). Apply: jobs in the GitHub environment.
+  #
+  # GitHub's default claim for an environment job names no branch, so AWS
+  # cannot tell main from any other branch: the environment's deployment-branch
+  # rule (main only) is what keeps other branches out, and docs/ci-cd.md makes
+  # it mandatory. With github_oidc_sub_includes_ref the repository's sub
+  # template is ["repo", "context", "ref"]: "context" is the part of the default
+  # claim after the repository (pull_request, ref:refs/heads/main,
+  # environment:production) and the ref follows it, so the apply role then
+  # trusts only jobs on main. Pull request numbers vary, so the pull request
+  # subject then needs a wildcard.
   github_ref_suffix = {
-    plan  = var.github_oidc_sub_includes_ref ? ":ref:refs/pull/*/merge" : ""
-    apply = var.github_oidc_sub_includes_ref ? ":ref:refs/heads/main" : ""
+    pull_request = var.github_oidc_sub_includes_ref ? ":ref:refs/pull/*/merge" : ""
+    main         = var.github_oidc_sub_includes_ref ? ":ref:refs/heads/main" : ""
   }
   github_role_subjects = var.enable_github_oidc ? {
-    plan  = "repo:${var.github_repository}:pull_request${local.github_ref_suffix.plan}"
-    apply = "repo:${var.github_repository}:environment:${var.github_environment}${local.github_ref_suffix.apply}"
+    plan = [
+      { sid = "GitHubActionsOIDCPullRequest", sub = "repo:${var.github_repository}:pull_request${local.github_ref_suffix.pull_request}" },
+      { sid = "GitHubActionsOIDCPushToMain", sub = "repo:${var.github_repository}:ref:refs/heads/main${local.github_ref_suffix.main}" },
+    ]
+    apply = [
+      { sid = "GitHubActionsOIDC", sub = "repo:${var.github_repository}:environment:${var.github_environment}${local.github_ref_suffix.main}" },
+    ]
   } : {}
 
   github_trust_policies = {
-    for role, subject in local.github_role_subjects : role => jsonencode({
+    for role, subjects in local.github_role_subjects : role => jsonencode({
       Version = "2012-10-17"
       Statement = [
-        {
-          Sid       = "GitHubActionsOIDC"
+        for subject in subjects : {
+          Sid       = subject.sid
           Effect    = "Allow"
           Principal = { Federated = local.github_oidc_provider_arn }
           Action    = "sts:AssumeRoleWithWebIdentity"
           # Exact subjects use StringEquals; only a wildcard needs StringLike.
-          Condition = strcontains(subject, "*") ? {
+          # Both operators in one statement would have to match together, so
+          # each subject gets its own statement.
+          Condition = strcontains(subject.sub, "*") ? {
             StringEquals = { "${local.github_oidc_host}:aud" = "sts.amazonaws.com" }
-            StringLike   = { "${local.github_oidc_host}:sub" = subject }
+            StringLike   = { "${local.github_oidc_host}:sub" = subject.sub }
             } : {
             StringEquals = {
               "${local.github_oidc_host}:aud" = "sts.amazonaws.com"
-              "${local.github_oidc_host}:sub" = subject
+              "${local.github_oidc_host}:sub" = subject.sub
             }
           }
-        },
+        }
       ]
     })
   }
@@ -59,14 +72,14 @@ resource "aws_iam_openid_connect_provider" "github" {
 }
 
 ################################################################################
-# Plan role: pull requests, read-only plus reading the state
+# Plan role: pull requests and pushes to main, read-only plus reading the state
 ################################################################################
 
 resource "aws_iam_role" "github_plan" {
   count = var.enable_github_oidc ? 1 : 0
 
   name               = "${var.name_prefix}-github-plan"
-  description        = "terraform plan from pull requests in ${var.github_repository}"
+  description        = "terraform plan for pull requests and pushes to main in ${var.github_repository}"
   assume_role_policy = local.github_trust_policies["plan"]
 }
 
@@ -77,7 +90,7 @@ resource "aws_iam_role_policy_attachment" "github_plan_read_only" {
   policy_arn = "arn:${local.partition}:iam::aws:policy/ReadOnlyAccess"
 }
 
-# Pull requests plan with -lock=false (deploy.yml), so the plan role only reads
+# The plan job runs with -lock=false (deploy.yml), so the plan role only reads
 # the state: no lock-file writes and no encryption with the state key.
 # ReadOnlyAccess also reads data, not only configuration: every object in every
 # bucket, DynamoDB items, log events, Lambda code, SSM parameters. Planning this
@@ -135,8 +148,8 @@ resource "aws_iam_role_policy" "github_plan_state" {
         ]
         Resource = "*"
       },
-      # The EKS module reads the latest Bottlerocket release for the system
-      # node group from a public parameter (/aws/service/bottlerocket/...).
+      # The stack reads the system node group's pinned Bottlerocket release
+      # from a public parameter (/aws/service/bottlerocket/...).
       # Public parameter ARNs carry no account ID.
       {
         Sid         = "DenyParameterReadsOutsidePublicAwsParameters"

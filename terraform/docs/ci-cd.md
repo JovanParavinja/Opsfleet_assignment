@@ -4,8 +4,9 @@ Two GitHub Actions workflows live in
 [`terraform/.github/workflows/`](../.github/workflows/):
 
 - [`ci.yml`](../.github/workflows/ci.yml) runs every check and needs no cloud credentials.
-- [`deploy.yml`](../.github/workflows/deploy.yml) plans on pull requests and applies on
-  pushes to `main`, using AWS credentials obtained through OIDC.
+- [`deploy.yml`](../.github/workflows/deploy.yml) plans on pull requests and on pushes to
+  `main`, applies a push's plan after approval, exactly as reviewed, and checks that the
+  deploy is live. It uses AWS credentials obtained through OIDC.
 
 ## Why the workflows are under `terraform/`
 
@@ -22,40 +23,46 @@ It runs on pull requests and on pushes to `main` that touch `terraform/**` or th
 workflows. The default token is read-only, every action is pinned to a commit SHA, and no
 job needs AWS.
 
-| Job                                      | Checks                                                                                                                         |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Terraform fmt, validate, test            | `terraform fmt -check`, then `init -backend=false`, `validate` and `test` (mocked providers) for the root and bootstrap stacks |
-| TFLint                                   | tflint with the AWS ruleset, recursive, including the registry modules                                                         |
-| Checkov                                  | Terraform and the rendered node-pool chart and examples; SARIF uploaded to code scanning (non-blocking, see below)             |
-| Node-pool chart and Kubernetes manifests | `helm lint --strict`, helm-unittest, then `scripts/validate-manifests.sh` on kind against the real Karpenter CRDs              |
-| Shell scripts and Makefile               | shellcheck, and `scripts/tests/run.sh` (teardown order, Makefile steps, workflow properties; all tools stubbed)                |
-| actionlint                               | the workflow files                                                                                                             |
-| Secret scan                              | gitleaks over the full git history                                                                                             |
+| Job                                      | Checks                                                                                                                                                                       |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Terraform fmt, validate, test            | `terraform fmt -check`, then `init -backend=false`, `validate` and `test` (mocked providers) for the root and bootstrap stacks                                               |
+| TFLint                                   | tflint with the AWS ruleset, recursive, including the registry modules                                                                                                       |
+| Checkov                                  | Terraform and the rendered node-pool chart and examples; SARIF uploaded to code scanning (non-blocking, see below)                                                           |
+| Node-pool chart and Kubernetes manifests | `helm lint --strict`, helm-unittest, then `scripts/validate-manifests.sh`: the example images (pinned by digest, amd64 and arm64), then kind against the real Karpenter CRDs |
+| Shell scripts and Makefile               | shellcheck, and `scripts/tests/run.sh` (teardown, verify, plan fingerprint, image check, pinned versions, Makefile, workflow properties; all tools stubbed)                  |
+| actionlint                               | the workflow files                                                                                                                                                           |
+| Secret scan                              | gitleaks over the full git history                                                                                                                                           |
 
 Checkov's findings fail the job in the scan step. The SARIF upload only feeds the Security
 tab and runs with `continue-on-error`, because a private repository without GitHub Code
 Security rejects it; the job has `actions: read`, which the upload needs in private
 repositories.
 
-`make ci` runs the same checks locally, except actionlint; see [local-testing.md](local-testing.md).
+`make ci` runs the same checks locally, actionlint included, with the same container images,
+after `make tool-versions` has checked that the local Terraform, tflint and Helm are the
+versions CI pins; see [local-testing.md](local-testing.md).
 
 ## What deploy does (`deploy.yml`)
 
-- **Plan** runs on pull requests from branches of the same repository. Pull requests from
-  forks get no OIDC token and are skipped. The job assumes the plan role and runs
-  `terraform plan -lock=false`: a plan writes nothing, so it takes no state lock, and the
-  plan role needs no write access to the state bucket. It writes the plan to the job
-  summary and posts it as a single PR comment, which later runs update instead of adding
-  new comments.
-- **Apply** runs on pushes to `main` that change what the root stack is built from, in the
-  `production` GitHub environment, and runs `terraform apply -auto-approve` with the state
-  lock. Pushes that change only docs, tests, examples, scripts, local tooling, the bootstrap
-  stack or `ci.yml` do not start it (the push path filters in `deploy.yml`). The apply plans
-  again and applies that new plan: the environment's reviewers approve a commit, not the
-  plan in the PR comment, see [the trade-offs](#trade-offs-and-production-hardening). A
-  `terraform-apply` concurrency group runs applies one at a time and never cancels one that
-  is in progress. The workflow's `if:` is not what protects the apply role, because a branch
-  can change it: the protected environment is, see
+- **Plan** runs on pull requests from branches of the same repository, and on pushes to
+  `main` that change what the root stack is built from. Pull requests from forks get no
+  OIDC token and are skipped; pushes that change only docs, tests, examples, scripts, local
+  tooling, the bootstrap stack or `ci.yml` start nothing (the push path filters in
+  `deploy.yml`). The job assumes the plan role and runs
+  `terraform plan -lock=false -detailed-exitcode -out=tfplan`: a plan writes nothing, so it
+  takes no state lock, and the plan role needs no write access to the state bucket. It
+  writes the plan to the job summary, with sensitive values masked. On a pull request it
+  also posts the plan as a single PR comment, which later runs update instead of adding new
+  comments. On a push it outputs whether the plan has changes and the plan's fingerprint
+  (below).
+- **Apply** needs the plan job and runs only when the push's plan has changes, in the
+  `production` GitHub environment. The environment's reviewers approve after reading the
+  plan job's summary, and the job applies exactly that plan or nothing, see
+  [Applying the reviewed plan](#applying-the-reviewed-plan). Then it checks that the deploy
+  is live, see [Verifying the deploy](#verifying-the-deploy). A `terraform-apply`
+  concurrency group runs applies one at a time and never cancels one that is in progress.
+  The workflow's `if:` is not what protects the apply role, because a branch can change it:
+  the protected environment is, see
   [step 1](#1-create-and-protect-the-production-environment).
 - Each job runs only when its repository variables are set. Without them, the jobs are
   skipped and the pipeline stays green in a repository with no AWS account attached.
@@ -68,12 +75,67 @@ repositories.
   and they show the account ID, resource ARNs and the cluster endpoint. For a real account,
   use a private repository or remove the *Comment the plan* step.
 
+### Applying the reviewed plan
+
+The production reviewers approve a plan: the one in the summary of the same run's plan job,
+made from the pushed commit. The apply job then applies that plan or nothing:
+
+1. It plans the same commit again, this time holding the state lock (`-out=tfplan`).
+2. It computes that plan's fingerprint and compares it with the plan job's. If they differ,
+   it stops before applying anything, with "State or code changed since review".
+3. It runs `terraform apply tfplan`. Terraform applies a saved plan without asking, and
+   refuses it if the state changed after the plan was made.
+
+**Why only a hash crosses the jobs.** The obvious design hands the reviewed plan file to the
+apply job as an artifact. A saved plan holds the configuration and state values
+unencrypted, sensitive ones included, and anyone with read access can download a
+repository's artifacts, which for a public repository means any GitHub user. So the plan
+file never leaves the plan job; only its fingerprint does, as a job output.
+
+**The fingerprint** ([`scripts/plan-fingerprint.sh`](../scripts/plan-fingerprint.sh)) is the
+SHA-256 of the plan's resource changes, as `terraform show -json` reports them: for every
+resource that would be created, updated, replaced or deleted, its address, the actions, and
+the values before and after, including which values stay unknown until apply. No-op entries
+and data source reads are left out, because they change nothing, and keys are sorted, so
+only content changes the fingerprint. Two plans with the same fingerprint make the same
+changes to the same resources. Both jobs run the same script from the same commit, so they
+cannot use different filters.
+
+**A mismatch** means something changed between the review and the apply: another apply
+changed the state (for example an older run of the workflow applied first), someone changed
+the infrastructure outside Terraform, or a data source now returns a different value (see
+[the trade-offs](#trade-offs-and-production-hardening)). Nothing was applied. Open the
+workflow run and use **Re-run all jobs**: the plan job plans again, and the reviewers
+approve the new plan. *Re-run failed jobs* re-runs only the apply job, which compares
+against the old fingerprint and fails again.
+
+### Verifying the deploy
+
+A deploy is done when it works, not when Terraform returns. After the apply, the job writes
+a kubeconfig for the cluster (`aws eks update-kubeconfig`, with the cluster name and region
+from the Terraform outputs) and runs [`scripts/verify.sh`](../scripts/verify.sh), which
+`make up` runs too. It waits up to five minutes each for:
+
+- the Karpenter controller Deployment to roll out;
+- every EC2NodeClass to be `Ready`: Karpenter resolved its AMI alias, subnets, security
+  groups and instance profile (conditions `AMIsReady`, `SubnetsReady`,
+  `SecurityGroupsReady`, `InstanceProfileReady`);
+- every NodePool to be `Ready`, which needs a `Ready` EC2NodeClass.
+
+If a check fails, the job fails and prints the status conditions of the controller, every
+EC2NodeClass and every NodePool, with the usual cause of each. The apply role can read all
+of them because it is a cluster admin: `CLUSTER_ADMIN_ARNS` must list it (the job's first
+step checks that), which gives it an access entry with `AmazonEKSClusterAdminPolicy` on the
+whole cluster.
+
 ### What the plan role exposes
 
-The plan role trusts every pull request job of the repository. Anyone with push access can
-change a workflow on a branch, open a pull request and run their own code with the role's
-credentials; pull requests from forks get no OIDC token. With those credentials the code can
-read:
+The plan role trusts every pull request job of the repository, and every job on `main` that
+references no environment (the push plan). Anyone with push access can change a workflow on
+a branch, open a pull request and run their own code with the role's credentials; pull
+requests from forks get no OIDC token. Code on `main` has passed review and the required
+checks, so trusting `main` adds no one who could not already use the role from a pull
+request. With those credentials the code can read:
 
 - configuration across the whole account, through `ReadOnlyAccess`: IAM roles and
   policies, security groups, resource policies, cluster and instance settings;
@@ -85,7 +147,7 @@ Explicit Denies remove the data reads a plan of this stack never needs: S3 objec
 the state bucket, DynamoDB items (`GetItem`, `BatchGetItem`, `Query`, `Scan`), CloudWatch
 log events, Live Tail and Logs Insights queries, Lambda function code (`lambda:GetFunction`),
 Secrets Manager secret values, and every SSM parameter except AWS's public `/aws/service/*`
-ones (the EKS module reads the latest Bottlerocket release from one). Treat push access to
+ones (the stack reads the system nodes' Bottlerocket release from one). Treat push access to
 the repository as read access to everything above.
 
 ## Activating it
@@ -101,8 +163,9 @@ This step is mandatory, and it comes before the roles exist. Create the environm
 
 - **Deployment branches and tags**: *Selected branches and tags*, with the single rule
   `main`. **Required.**
-- **Required reviewers**: recommended. A person then approves each apply after the merge;
-  the workflow is the same either way.
+- **Required reviewers**: recommended. A person then reads the plan job's summary and
+  approves each apply after the merge. Without reviewers the apply follows the plan job at
+  once; it still applies only the plan in that summary, but nobody has read it.
 
 Why it is required: the apply role trusts every job that runs in the `production`
 environment, and GitHub's token for such a job (`sub = repo:<repo>:environment:production`)
@@ -151,16 +214,23 @@ terraform -chdir=bootstrap output
 
 This creates two roles (`<repo>` stands for the `github_repository` value):
 
-| Role                         | Trusted `sub` claim                  | Permissions                                                                                      |
-| ---------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------ |
-| `<name_prefix>-github-plan`  | `repo:<repo>:pull_request`           | `ReadOnlyAccess` minus data reads, reading and decrypting the state                              |
-| `<name_prefix>-github-apply` | `repo:<repo>:environment:production` | `AdministratorAccess` (POC trade-off, see below)                                                 |
+| Role                         | Trusted `sub` claims                                                                                    | Permissions                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `<name_prefix>-github-plan`  | `repo:<repo>:pull_request` (pull requests), `repo:<repo>:ref:refs/heads/main` (the push plan on `main`) | `ReadOnlyAccess` minus data reads, reading and decrypting the state |
+| `<name_prefix>-github-apply` | `repo:<repo>:environment:production`                                                                    | `AdministratorAccess` (POC trade-off, see below)                    |
 
-The plan role cannot write to the state bucket or encrypt with the state key, because plans
-run with `-lock=false`. `ReadOnlyAccess` alone would let it read every object in every
-bucket of the account, so an explicit Deny with `NotResource` limits `s3:GetObject` and
-`s3:GetObjectVersion` to the state bucket's objects. Further Denies remove the other data
-reads, see [What the plan role exposes](#what-the-plan-role-exposes).
+Each subject is an exact match (`StringEquals`) in its own statement of the trust policy.
+The push plan's job references no environment, so GitHub's token names the branch:
+`repo:<repo>:ref:refs/heads/main`. If you applied the bootstrap stack before the push plan
+existed, re-apply it with the same variables: it adds that subject to the plan role.
+Otherwise the push plan cannot log in to AWS, and nothing is applied (it fails closed).
+The apply job needs the plan job, so applies need `AWS_PLAN_ROLE_ARN` (step 5) as well.
+
+The plan role cannot write to the state bucket or encrypt with the state key, because the
+plan job runs with `-lock=false`. `ReadOnlyAccess` alone would let it read every object in
+every bucket of the account, so an explicit Deny with `NotResource` limits `s3:GetObject`
+and `s3:GetObjectVersion` to the state bucket's objects. Further Denies remove the other
+data reads, see [What the plan role exposes](#what-the-plan-role-exposes).
 
 ### 3. Optional: pin the branch in AWS too
 
@@ -183,10 +253,32 @@ terraform -chdir=bootstrap apply \
 
 The roles then trust these subjects:
 
-| Role                         | Trusted `sub` claim                                                       |
+| Role                         | Trusted `sub` claims                                                      |
 | ---------------------------- | ------------------------------------------------------------------------- |
 | `<name_prefix>-github-plan`  | `repo:<repo>:pull_request:ref:refs/pull/*/merge` (`StringLike`, any PR)   |
+|                              | `repo:<repo>:ref:refs/heads/main:ref:refs/heads/main` (`StringEquals`)    |
 | `<name_prefix>-github-apply` | `repo:<repo>:environment:production:ref:refs/heads/main` (`StringEquals`) |
+
+How these are built, from GitHub's
+[OIDC reference](https://docs.github.com/en/actions/reference/security/oidc): with a custom
+template, the claim is the listed keys in order, each as `key:value`, except `context`,
+which GitHub defines as "the part that follows the repository in the default `sub`
+format". That part is `pull_request` for a pull request job, `environment:production` for
+a job in the environment, and `ref:refs/heads/main` for the push plan, whose default claim
+is `repo:<repo>:ref:refs/heads/main`. The `ref` key then appends the job's git ref. The
+reference has worked examples for `context` with an environment, not for a push job, so
+the push subject repeating `ref:refs/heads/main` follows from that definition rather than
+from a published example. If the push plan's AWS login fails after this step, compare the
+subject above with the token's actual `sub` claim, which a step in the plan job can print
+(the claim is not secret; the token is, and is not printed):
+
+```yaml
+- uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+  with:
+    script: |
+      const token = await core.getIDToken('sts.amazonaws.com');
+      core.info(JSON.parse(Buffer.from(token.split('.')[1], 'base64url')).sub);
+```
 
 A job in `production` on any other branch now gets a token that AWS rejects, even if the
 environment rule were missing or bypassed. Keep the step 1 rule anyway. The template applies
@@ -268,12 +360,14 @@ protection), for `main`:
 - block force pushes and deletions.
 
 Set it while the pull request is open, because GitHub suggests the names of checks that have
-run recently. Merging the pull request then triggers the first apply.
+run recently. Merging the pull request then starts the first push plan and, once a reviewer
+approves it, the first apply.
 
-Why it is mandatory: the apply job neither waits for CI nor looks at the plan comment. It runs
-on every push to `main` that changes the infrastructure. Without required checks, a commit
-that failed CI, or a direct push that never had a plan, goes straight to the apply, and the
-environment's reviewers, who approve a commit and not a plan, are the only gate.
+Why it is mandatory: the deploy workflow does not wait for CI, and its apply follows the plan
+of the push, not the plan comment on the pull request. It runs on every push to `main` that
+changes the infrastructure. Without required checks, a commit that failed CI, or a direct
+push that no pull request ever planned, goes straight to the push plan and the apply, and
+the environment's reviewers, reading that plan, are the only gate.
 
 Both workflows filter pull requests by path, and GitHub reports nothing for a workflow its
 filter skipped. A required check from it then stays pending, so a pull request that
@@ -303,21 +397,22 @@ ARN lists.
   configuration across the whole account, and anyone with push access can use it (see
   [What the plan role exposes](#what-the-plan-role-exposes)). A production plan role would
   get a read policy scoped to the services the stack uses.
-- **The apply re-plans; reviewers approve a commit, not a plan.** The apply job runs
-  `terraform apply -auto-approve`, which plans again against the live state and applies that
-  plan without showing it to anyone first. It can differ from the PR comment when `main`, the
-  infrastructure or a data source changed in between. Two data sources change on their own:
-  the system node group follows the latest Bottlerocket release for the cluster version
-  (`use_latest_ami_release_version`, the EKS module default), and the add-ons follow the
-  newest add-on version (`most_recent`, also the default). Any apply, even for an unrelated
-  change, therefore rolls the two system nodes when a new AMI release is out, and updates an
-  add-on when a new version is published. Required checks on `main` (step 6) keep commits
-  that failed CI or never had a plan away from the apply. The next step is to apply exactly
-  the reviewed plan: the plan job saves `tfplan` as an artifact, and the apply job downloads
-  it and runs `terraform apply tfplan`, which refuses a plan whose state has changed since.
-  A saved plan holds configuration and state values unencrypted, sensitive ones included,
-  and anyone with read access can download a repository's artifacts, which for a public
-  repository means any GitHub user. That step therefore needs a private repository or an
-  encrypted artifact.
+- **Reviewers approve a plan; only its fingerprint crosses jobs.** The production reviewers
+  approve the push plan in the plan job's summary, and the apply job applies a plan with the
+  same fingerprint or nothing (see [Applying the reviewed plan](#applying-the-reviewed-plan)).
+  The push plan can differ from the PR comment when `main`, the infrastructure or a data
+  source changed in between; what reviewers approve is the push plan, made from the merged
+  commit. The stack pins what would otherwise move on its own: the system node group runs
+  the Bottlerocket release set by `bottlerocket_version`, and each add-on runs the version
+  EKS marks as the default for the Kubernetes version, or the build pinned in
+  `addon_versions` (see [design-decisions.md](design-decisions.md)). What can still change
+  without a commit is AWS moving an add-on's default within a Kubernetes version. Such a
+  change shows in the push plan before
+  anyone approves it; if it appears only after the review, the fingerprints differ and
+  nothing is applied. The apply job plans a second time rather than reuse the reviewed plan
+  file, because handing that file over means an artifact that holds unencrypted state and
+  configuration values, downloadable by any GitHub user on a public repository. With a
+  private repository, or an encrypted artifact, the apply could run the reviewed file itself
+  and skip the second plan.
 - **One environment.** Multi-account promotion (dev, staging, prod) with per-account roles
   is described in [production-path.md](production-path.md).

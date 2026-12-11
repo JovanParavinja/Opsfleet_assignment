@@ -1,9 +1,22 @@
-# Plan on pull requests (posted as a PR comment), apply on pushes to main that
-# change the infrastructure. The apply plans again: environment reviewers
-# approve a commit, not the PR's plan, and required status checks on main are
-# what keep failed or unplanned commits away from it (docs/ci-cd.md, step 6).
-# AWS access is OIDC only: short-lived credentials for the roles created by
-# bootstrap with enable_github_oidc = true. No AWS keys are stored in GitHub.
+# Plan on pull requests (posted as a PR comment) and on pushes to main that
+# change the infrastructure. A push's plan is applied after approval, exactly
+# as reviewed or not at all (docs/ci-cd.md, "What deploy does"):
+#   plan   plans the pushed commit without the state lock, writes the plan to
+#          the job summary, and outputs whether anything changes and the plan's
+#          fingerprint: the SHA-256 of its resource changes
+#          (scripts/plan-fingerprint.sh). Only that hash leaves the job. A saved
+#          plan holds unencrypted state and configuration values, and anyone
+#          can download the artifacts of a public repository.
+#   apply  runs only when the plan has changes, in the `production`
+#          environment, whose reviewers approve after reading the plan job's
+#          summary. It plans again with the state lock, stops unless that plan
+#          has the reviewed fingerprint, applies its saved plan (Terraform
+#          also rejects it if the state changed in between), and checks that
+#          the deploy is live (scripts/verify.sh).
+# Required status checks on main keep commits that failed CI away from it
+# (docs/ci-cd.md, step 6). AWS access is OIDC only: short-lived credentials for
+# the roles created by bootstrap with enable_github_oidc = true. No AWS keys
+# are stored in GitHub.
 #
 # The apply job's `if:` is not a security boundary: anyone who can push a
 # branch can edit this file there. AWS trusts the apply role for any job in the
@@ -63,6 +76,7 @@ permissions:
 defaults:
   run:
     working-directory: terraform
+    shell: bash # -eo pipefail
 
 env:
   TERRAFORM_VERSION: 1.17.3
@@ -83,10 +97,15 @@ env:
 jobs:
   plan:
     name: Plan
-    # Pull requests from forks get no OIDC token and must not reach AWS.
+    # Pull requests from forks get no OIDC token and must not reach AWS. The
+    # push to main runs no environment, so its token's sub is
+    # repo:<repo>:ref:refs/heads/main, which the plan role trusts too.
     if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
+      (
+        (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository) ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      ) &&
       vars.AWS_PLAN_ROLE_ARN != '' && vars.AWS_REGION != '' &&
       vars.TF_STATE_BUCKET != '' && vars.TF_STATE_KMS_KEY_ID != ''
     runs-on: ubuntu-24.04
@@ -94,10 +113,16 @@ jobs:
     permissions:
       contents: read
       id-token: write # OIDC token for AWS
-      pull-requests: write # plan comment
+      pull-requests: write # plan comment (pull requests only)
+    # A newer push to a pull request cancels its older plan. A push to main
+    # never cancels a running plan (its apply needs it); it can replace one
+    # still waiting, whose commit it contains.
     concurrency:
-      group: terraform-plan-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      group: terraform-plan-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      changes_hash: ${{ steps.plan.outputs.changes_hash }}
     steps:
       # The Helm provider reads the release secrets during plan.
       - name: Check that the plan role can read the cluster
@@ -127,20 +152,56 @@ jobs:
           -backend-config=use_lockfile=true
           -backend-config=encrypt=true
       # A plan writes nothing, so it takes no state lock. The plan role
-      # therefore has no write access to the state bucket at all.
+      # therefore has no write access to the state bucket at all. Exit code 2
+      # of -detailed-exitcode means "changes"; without changes the apply job
+      # is skipped.
       - name: Terraform plan
-        run: terraform plan -lock=false -out=tfplan
-      - name: Render the plan
-        run: terraform show -no-color tfplan > plan.txt
-      - name: Job summary
+        id: plan
         run: |
+          status=0
+          terraform plan -lock=false -input=false -detailed-exitcode -out=tfplan || status=$?
+          case $status in
+            0) changes=false ;;
+            2) changes=true ;;
+            *) exit "$status" ;;
+          esac
+          changes_hash=$(bash scripts/plan-fingerprint.sh tfplan)
+          {
+            echo "changes=$changes"
+            echo "changes_hash=$changes_hash"
+          } >>"$GITHUB_OUTPUT"
+      # Sensitive values are masked in this rendering.
+      - name: Render the plan
+        run: terraform show -no-color tfplan >plan.txt
+      # What the production reviewers read before they approve the apply.
+      - name: Job summary
+        env:
+          CHANGES: ${{ steps.plan.outputs.changes }}
+          CHANGES_HASH: ${{ steps.plan.outputs.changes_hash }}
+        run: |
+          limit=900000 # GitHub accepts up to 1 MiB of summary per step
           {
             echo '### Terraform plan'
-            echo '```'
-            head -c 900000 plan.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo
+            if [[ $CHANGES == true ]]; then
+              echo "Fingerprint of the resource changes: \`$CHANGES_HASH\`."
+              echo 'On a push to main, the apply job applies a plan only if it has this fingerprint.'
+            else
+              echo 'No changes: nothing to apply.'
+            fi
+            echo
+            # A four-backtick fence: a plan line starting with ``` cannot close it.
+            echo '````text'
+            if (($(wc -c <plan.txt) > limit)); then
+              head -c "$limit" plan.txt | sed '$d' # whole lines only
+              echo "... truncated: the log of the Terraform plan step has the full plan"
+            else
+              cat plan.txt
+            fi
+            echo '````'
+          } >>"$GITHUB_STEP_SUMMARY"
       - name: Comment the plan on the pull request
+        if: github.event_name == 'pull_request'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           PLAN_FILE: terraform/plan.txt
@@ -182,15 +243,18 @@ jobs:
 
   apply:
     name: Apply
+    needs: plan
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.changes == 'true' &&
       vars.AWS_APPLY_ROLE_ARN != '' && vars.AWS_REGION != '' &&
       vars.TF_STATE_BUCKET != '' && vars.TF_STATE_KMS_KEY_ID != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60 # the OIDC role session lasts one hour
     # The apply role trusts only jobs in this environment. The environment's
     # deployment-branch rule (main only, mandatory) is what keeps other branches
-    # out; its required reviewers approve each apply.
+    # out; its required reviewers approve each apply after reading the plan
+    # job's summary.
     environment: production
     concurrency:
       group: terraform-apply
@@ -227,5 +291,32 @@ jobs:
           -backend-config="kms_key_id=$TF_STATE_KMS_KEY_ID"
           -backend-config=use_lockfile=true
           -backend-config=encrypt=true
+      # The reviewed plan file stayed in the plan job; this job plans the same
+      # commit again, with the state lock, and applies only a plan with the
+      # same resource changes.
+      - name: Terraform plan
+        run: terraform plan -input=false -lock-timeout=10m -out=tfplan
+      - name: Check that this is the reviewed plan
+        env:
+          REVIEWED_HASH: ${{ needs.plan.outputs.changes_hash }}
+        run: |
+          changes_hash=$(bash scripts/plan-fingerprint.sh tfplan)
+          if [[ $changes_hash != "$REVIEWED_HASH" ]]; then
+            echo "::error title=Plan changed since review::State or code changed since review: this plan's fingerprint is $changes_hash, the reviewed plan's is $REVIEWED_HASH. Nothing was applied; re-run the workflow with 'Re-run all jobs', so that the plan job plans again and the reviewers approve the new plan."
+            exit 1
+          fi
+          echo "Same resource changes as the reviewed plan (fingerprint $changes_hash)."
+      # A saved plan applies without a prompt, and Terraform refuses it if the
+      # state changed after it was made.
       - name: Terraform apply
-        run: terraform apply -auto-approve -input=false -lock-timeout=10m
+        run: terraform apply -input=false -lock-timeout=10m tfplan
+      # The apply role is a cluster admin: the first step checks that
+      # CLUSTER_ADMIN_ARNS lists it.
+      - name: Point kubectl at the cluster
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+        run: aws eks update-kubeconfig --region "$(terraform output -raw region)" --name "$(terraform output -raw cluster_name)"
+      - name: Verify that the deploy is live
+        env:
+          KUBECONFIG: ${{ runner.temp }}/kubeconfig
+        run: bash scripts/verify.sh
