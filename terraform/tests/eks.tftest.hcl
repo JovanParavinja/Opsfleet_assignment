@@ -75,6 +75,87 @@ run "system_node_volumes_encrypted" {
   }
 }
 
+# The system nodes run the Bottlerocket release pinned in bottlerocket_version,
+# the same one as the Karpenter nodes, instead of whatever is latest when a
+# plan runs. Like the AMI type, the release version is not exposed by the node
+# group submodule; the wiring proof is in system_node_group_is_tainted_graviton_on_demand.
+run "system_node_ami_pinned_to_bottlerocket_version" {
+  command = plan
+
+  override_data {
+    target = data.aws_ssm_parameter.system_node_release_version
+    values = {
+      value = "1.71.0-6d4f3a1c"
+    }
+  }
+
+  assert {
+    condition     = data.aws_ssm_parameter.system_node_release_version.name == "/aws/service/bottlerocket/aws-k8s-1.37/arm64/1.71.0/image_version"
+    error_message = "The release version must come from the public SSM parameter of the pinned Bottlerocket release (arm64, aws-k8s-1.37 variant)."
+  }
+
+  assert {
+    condition     = local.system_node_group.use_latest_ami_release_version == false
+    error_message = "The system node group must not follow the latest AMI release on every plan."
+  }
+
+  assert {
+    condition     = local.system_node_group.ami_release_version == "1.71.0-6d4f3a1c"
+    error_message = "The system node group must run the release version the SSM parameter returns."
+  }
+}
+
+run "system_node_ami_follows_version_variables" {
+  command = plan
+
+  variables {
+    kubernetes_version   = "1.38"
+    bottlerocket_version = "v1.72.3"
+  }
+
+  assert {
+    condition     = data.aws_ssm_parameter.system_node_release_version.name == "/aws/service/bottlerocket/aws-k8s-1.38/arm64/1.72.3/image_version"
+    error_message = "The SSM parameter must follow kubernetes_version and bottlerocket_version (without its leading v)."
+  }
+}
+
+# Add-ons get the version EKS marks as the default for the cluster's
+# Kubernetes version, not the newest build, so an unrelated apply never
+# upgrades them. most_recent is only visible in the local (see above).
+run "addons_use_default_version" {
+  command = apply
+
+  assert {
+    condition     = alltrue([for addon in values(local.cluster_addons) : addon.most_recent == false])
+    error_message = "Every add-on must set most_recent = false, or any apply upgrades it to the newest build."
+  }
+
+  assert {
+    condition     = alltrue([for addon in values(module.eks.cluster_addons) : addon.addon_version == "v1.0.0-eksbuild.1"])
+    error_message = "Without addon_versions, every add-on must get the version the module resolves for the cluster's Kubernetes version."
+  }
+}
+
+run "addon_versions_pin_exact_builds" {
+  command = apply
+
+  variables {
+    addon_versions = {
+      coredns = "v1.13.2-eksbuild.1"
+    }
+  }
+
+  assert {
+    condition     = module.eks.cluster_addons["coredns"].addon_version == "v1.13.2-eksbuild.1"
+    error_message = "An add-on listed in addon_versions must be installed at exactly that version."
+  }
+
+  assert {
+    condition     = module.eks.cluster_addons["kube-proxy"].addon_version == "v1.0.0-eksbuild.1"
+    error_message = "Add-ons not listed in addon_versions must keep the resolved default version."
+  }
+}
+
 run "vpc_cni_enforces_network_policy" {
   command = apply
 

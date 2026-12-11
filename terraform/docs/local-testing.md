@@ -3,20 +3,43 @@
 Every check runs without an AWS account and without credentials. Run them from
 `terraform/`.
 
-| Command             | Runs                                                                                                            | Needs                                       |
-| ------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `make test`         | `terraform test` for the root and bootstrap stacks, `helm lint --strict`, helm-unittest, `scripts/tests/run.sh` | terraform, helm, Docker (for helm-unittest) |
-| `make lint`         | tflint with the AWS ruleset (root, bootstrap and the registry modules), shellcheck                              | terraform, tflint, shellcheck               |
-| `make validate`     | `terraform validate` for both stacks (after `init -backend=false`)                                              | terraform                                   |
-| `make fmt-check`    | `terraform fmt -check -recursive`                                                                               | terraform                                   |
-| `make validate-k8s` | `scripts/validate-manifests.sh`: the node-pool chart and `examples/` against the real Karpenter CRDs on kind    | Docker, kind, kubectl, helm                 |
-| `make security`     | checkov on Terraform and the rendered manifests (`make render`), gitleaks on the git history                    | helm, checkov, gitleaks, git                |
-| `make ci`           | all of the above, one after another: every CI check except actionlint                                           | everything above                            |
+| Command              | Runs                                                                                                                             | Needs                           |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `make tool-versions` | compares the local Terraform, tflint and Helm with the versions in `ci.yml`                                                      | terraform, tflint, helm         |
+| `make test`          | `terraform test` for the root and bootstrap stacks, `helm lint --strict`, helm-unittest, `scripts/tests/run.sh`                  | terraform, helm, Docker, jq     |
+| `make lint`          | tflint with the AWS ruleset (root, bootstrap and the registry modules), shellcheck, actionlint                                   | terraform, tflint, Docker       |
+| `make validate`      | `terraform validate` for both stacks (after `init -backend=false`)                                                               | terraform                       |
+| `make fmt-check`     | `terraform fmt -check -recursive`                                                                                                | terraform                       |
+| `make validate-k8s`  | `scripts/validate-manifests.sh`: the example images, then the node-pool chart and `examples/` against the Karpenter CRDs on kind | Docker, kind, kubectl, helm, jq |
+| `make security`      | checkov on Terraform and the rendered manifests (`make render`), gitleaks on the git history                                     | helm, Docker, git               |
+| `make ci`            | `make tool-versions`, then all of the above, one after another: every CI check                                                   | everything above                |
 
-You also need GNU make and bash. The tool versions CI uses are a good baseline: Terraform
-1.17.3, tflint v0.66.0 with `tflint-ruleset-aws` 0.50.0, checkov 3.4.14, Helm 4.3,
-helm-unittest 1.3.0, kind v0.33.0, shellcheck v0.12.0, gitleaks v8.30.1 and actionlint
-1.7.12.
+You also need GNU make, bash and jq. `make ci` runs the checks CI runs, with the versions CI
+runs:
+
+- **Required locally, the versions in `ci.yml`**: Terraform 1.17.3, tflint v0.66.0 and Helm
+  v4.3.3. `make ci` starts with `make tool-versions`, which reads them from `ci.yml`'s env
+  (`TERRAFORM_VERSION`, `TFLINT_VERSION`, `HELM_VERSION`) and stops on any difference.
+  tflint installs `tflint-ruleset-aws` 0.50.0, pinned in `.tflint.hcl`.
+- **Run in containers, with `ci.yml`'s images**: checkov (`bridgecrew/checkov:3.4.14`),
+  helm-unittest (`helmunittest/helm-unittest:4.3.0-1.3.0`), shellcheck
+  (`koalaman/shellcheck:v0.12.0`), actionlint (`rhysd/actionlint:1.7.12`) and gitleaks
+  (`zricethezav/gitleaks:v8.30.1`). The Makefile's defaults are `docker run` commands with
+  these images, and a script test fails if they differ from `ci.yml`.
+- **On the host for `make validate-k8s`**: kind v0.33.0 (CI's `KIND_VERSION`), kubectl and
+  Docker.
+
+A mismatch names the tool, both versions and where CI sets it, then stops `make ci`:
+
+```text
+$ make tool-versions
+error: terraform 1.10.1 found, CI uses 1.17.3 (TERRAFORM_VERSION in ci.yml)
+ok: tflint 0.66.0
+error: helm 4.3.0 found, CI uses 4.3.3 (HELM_VERSION in ci.yml)
+Install the versions CI uses, or point the Make variables at containers, e.g.
+  make ci TERRAFORM='docker run --rm -v "$(CURDIR):$(CURDIR)" -w "$(CURDIR)" hashicorp/terraform:<version>'
+(docs/local-testing.md, "Running tools in Docker").
+```
 
 ## What each layer proves
 
@@ -30,8 +53,10 @@ passed on fails a test:
 - the subnet CIDRs, the AZ-ID exclusion, and the clear error for too few AZs;
 - the discovery tags, and one NAT gateway by default or one per AZ on request;
 - EKS 1.37 and KMS-encrypted Secrets;
-- the system node group's taint, label, capacity type and encrypted volumes;
-- network policy enabled, and add-ons installed before compute;
+- the system node group's taint, label, capacity type and encrypted volumes, and its
+  Bottlerocket release read from the SSM parameter of `bottlerocket_version`, not the latest;
+- network policy enabled, and add-ons installed before compute, at the EKS default version
+  unless `addon_versions` pins a build;
 - access entries, with the read-only entry scoped to `kube-system`;
 - that the interruption queue and `AWS_REGION` reach the controller, the chart versions
   are pinned, and `skip_crds` is set;
@@ -41,8 +66,11 @@ passed on fails a test:
 - the variable validations.
 
 The bootstrap tests check that OIDC is opt-in, the trust-policy subjects with GitHub's
-default claims and with the ref added (`github_oidc_sub_includes_ref`), the immutable
-`owner@<id>/repo@<id>` subject form, an existing OIDC provider being reused, that the plan
+default claims and with the ref added (`github_oidc_sub_includes_ref`): the plan role trusts
+exactly pull requests and jobs on `main`, each subject exact unless it needs a wildcard, and
+the apply role's trust policy is exactly one statement for the `production` environment.
+They cover the immutable `owner@<id>/repo@<id>` subject form with and without the ref, an
+existing OIDC provider being reused, that the plan
 role only reads the state and cannot read other buckets' objects or data (DynamoDB items,
 log events, Lambda code, secret values, non-public SSM parameters), the bucket hardening, and
 the `backend.hcl` content, including `use_lockfile` and `kms_key_id`.
@@ -55,9 +83,17 @@ requirement values as strings, budgets, consolidation, expiry, `terminationGrace
 CPU and memory limits. It also checks that `values.schema.json` rejects unknown keys, wrong
 types, unknown architectures and malformed taints.
 
-**kind validation (`make validate-k8s`).** A throwaway kind cluster (Kubernetes 1.37,
-pinned by digest) installs the real `karpenter-crd` 1.15.4 chart. The rendered node-pool
-chart and `examples/` then go through `kubectl apply --dry-run=server --validate=strict`.
+**kind validation (`make validate-k8s`).** First, every `image:` in `examples/` must be
+pinned by `@sha256:` digest and that digest must be an image index with `linux/amd64` and
+`linux/arm64` ([`scripts/check-images.sh`](../scripts/check-images.sh), which reads the
+registry with `docker buildx imagetools inspect --raw`); an amd64-only image would
+crash-loop on the Graviton pool. Then a throwaway kind cluster (Kubernetes 1.37,
+pinned by digest) installs the real `karpenter-crd` chart, at `karpenter_version` from
+`variables.tf` (1.15.4), and the chart is rendered with `bottlerocket_version` from the same
+file; `KARPENTER_VERSION` and `BOTTLEROCKET_VERSION` override them, and
+`scripts/validate-manifests.sh --versions` prints what it will use. The rendered node-pool
+chart and `examples/` (Deployments and their PodDisruptionBudgets) then go through
+`kubectl apply --dry-run=server --validate=strict`.
 The API server checks them against the CRDs' OpenAPI schemas and CEL rules, and enforces Pod
 Security `restricted` on the demo namespace; warnings count as failures. A self-test runs
 first. It applies two invalid NodePools, one breaking the schema and one breaking a CEL
@@ -71,8 +107,8 @@ KEEP_CLUSTER=1 make validate-k8s                 # keep the kind cluster for rep
 ```
 
 **Script tests (`scripts/tests/run.sh`).** The operational scripts run against stub
-`terraform`, `kubectl` and `aws` binaries that log their calls, and `make -n` prints the
-Makefile recipes without running them. The tests assert:
+`terraform`, `kubectl`, `aws` and `docker` binaries that log their calls, and `make -n`
+prints the Makefile recipes without running them. The tests assert:
 
 - teardown order: workloads, then NodePools, then waiting for NodeClaims, then
   `terraform destroy`;
@@ -81,11 +117,28 @@ Makefile recipes without running them. The tests assert:
   `describe-cluster` error;
 - the Spot service-linked role script checks before it creates, tolerates "already exists",
   and fails on unexpected errors;
-- `make up` and `make bootstrap` run their steps in order;
+- `verify.sh` checks the controller rollout, then the EC2NodeClasses, then the NodePools;
+  on a failure it prints their status conditions, exits non-zero and skips the later checks;
+- the plan fingerprint ignores no-op entries, data source reads and JSON key order, changes
+  with any planned value, action, unknown value or address, and fails rather than print a
+  fingerprint for a plan it cannot read;
+- the image check accepts a digest-pinned amd64 and arm64 index, and rejects an
+  amd64-only index, a single-platform manifest and a tag without a digest (stubbed
+  registry); `validate-manifests.sh` runs it before it creates a kind cluster;
+- `variables.tf` is the one source of the pinned versions: `validate-manifests.sh` reads its
+  defaults from it (environment overrides win), and `ci.yml`, the Makefile, the chart's
+  `appVersion`, the kind node image's Kubernetes minor and the Terraform tests agree with
+  it; `ci.yml` and `deploy.yml` pin the same Terraform;
+- the Makefile's container images equal `ci.yml`'s, `make tool-versions` reports every
+  mismatch with CI's version, and `make ci` checks the versions first and runs actionlint;
+- `make up` (init, apply, kubeconfig, verify) and `make bootstrap` run their steps in order;
 - the workflows pin actions by SHA, default to a read-only token, use no static AWS keys,
   plan without the state lock, apply in the `production` environment, serialize applies,
   skip the apply for pushes that change only docs, tests, examples or scripts (the push path
   filters, evaluated the way GitHub applies them), and never fail CI on the SARIF upload;
+- deploy plans the push to `main` and writes the plan to the job summary; the apply job
+  needs that plan, runs only when it has changes, compares fingerprints, applies the saved
+  `tfplan` (never `-auto-approve`), and runs `verify.sh` after the apply;
 - the workflow tests pass with the workflows in `terraform/.github/workflows/` and, after
   activation, in `.github/workflows/` at the repository root (a copy in a temporary
   repository is checked in both layouts).
@@ -102,25 +155,29 @@ Pass test names to run a subset, e.g. `bash scripts/tests/run.sh teardown_order 
   `checkov.io/skip<n>` annotations in manifests), or in `.checkov.yaml` for the one
   repository-wide skip.
 - gitleaks finds secrets anywhere in the git history.
-- actionlint (CI only) type-checks the workflows, including expressions and the scripts
-  inside `run:` steps.
+- actionlint (`make lint`) type-checks the workflows, including expressions and the
+  scripts inside `run:` steps.
 
 ## Running tools in Docker
 
-You do not need to install every tool. `make test` already runs helm-unittest from the
-`helmunittest/helm-unittest:4.3.0-1.3.0` image. Every other tool is a Make variable
-(`TERRAFORM`, `TFLINT`, `CHECKOV`, `GITLEAKS`, `SHELLCHECK`, `HELM`, `KUBECTL`, `AWS`,
-`HELM_UNITTEST`), so you can point it at a container. Mount the directory at the same path
-inside the container (`$(CURDIR)` is expanded by make), because the Makefile passes some
-absolute paths:
+The scanners and helm-unittest already run in Docker: the Makefile's defaults for
+`CHECKOV`, `GITLEAKS`, `SHELLCHECK`, `ACTIONLINT` and `HELM_UNITTEST` are `docker run`
+commands with `ci.yml`'s images (the `*_IMAGE` variables). gitleaks and actionlint mount the
+repository root, gitleaks to read the git history; checkov mounts `terraform/` and writes the
+registry modules it downloads to `.external_modules/` there. Each is a Make variable, so a
+local binary works too, e.g. `make lint SHELLCHECK=shellcheck`.
+
+Terraform, tflint and Helm run from the host and must be CI's versions (`make tool-versions`).
+Instead of installing those versions, point the variables at containers. Mount the directory
+at the same path inside the container (`$(CURDIR)` is expanded by make), because the
+Makefile passes some absolute paths:
 
 ```bash
 DOCKER_RUN='docker run --rm -v "$(CURDIR):$(CURDIR)" -w "$(CURDIR)"'
 
 make lint \
   TERRAFORM="$DOCKER_RUN hashicorp/terraform:1.17.3" \
-  TFLINT="$DOCKER_RUN -v tflint-plugins:/root/.tflint.d --entrypoint tflint ghcr.io/terraform-linters/tflint:v0.66.0" \
-  SHELLCHECK="$DOCKER_RUN koalaman/shellcheck:v0.12.0"
+  TFLINT="$DOCKER_RUN -v tflint-plugins:/root/.tflint.d --entrypoint tflint ghcr.io/terraform-linters/tflint:v0.66.0"
 
 make test TERRAFORM="$DOCKER_RUN hashicorp/terraform:1.17.3"
 

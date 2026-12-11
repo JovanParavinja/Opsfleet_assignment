@@ -98,6 +98,15 @@ Karpenter node without credentials. The `eks-pod-identity-agent` add-on and
 itself keeps the upstream default and uses `AmazonEKS_CNI_Policy` on the node roles. Moving
 it to Pod Identity is a hardening step in the production path.
 
+**Add-ons at the EKS default version, not the newest.** Each managed add-on sets
+`most_recent = false`. The module then installs the version that EKS marks as the default
+for the cluster's Kubernetes version (its `aws_eks_addon_version` lookup) instead of the
+newest build. With the module default, `most_recent = true`, any apply after AWS publishes a
+build would upgrade the add-on, even an apply for an unrelated change. AWS sets the default
+per Kubernetes version, so add-ons move with a Kubernetes upgrade. Where even that is too
+loose, `addon_versions` pins exact builds, for example
+`addon_versions = { coredns = "v1.13.2-eksbuild.1" }`.
+
 **System node group: Graviton, on-demand, tainted.** Two `m7g.large` Bottlerocket nodes
 (`BOTTLEROCKET_ARM_64`), on-demand, labelled `karpenter.sh/controller=true` and tainted
 `CriticalAddonsOnly=true:NoSchedule`. Karpenter must not run on nodes it manages. If it
@@ -163,11 +172,14 @@ underused nodes go quickly. The disruption budget is `nodes: "10%"`, so consolid
 drift, the voluntary disruptions, never replace more than a tenth of a pool at once.
 `expireAfter: 720h` replaces every node within 30 days, so no node runs for months. Expiry
 is forceful: the budget does not hold it back, so Karpenter starts draining a node as soon
-as it expires, and nodes launched together expire together. The controls on expiry are
-PodDisruptionBudgets, which the drain respects, and `terminationGracePeriod: 24h`, which caps
-how long a draining node waits for pods that block eviction (a PodDisruptionBudget that
-never allows it, `karpenter.sh/do-not-disrupt`). After that the remaining pods are deleted,
-so expiry and drift cannot stall indefinitely. Workloads therefore need PDBs.
+as it expires, and nodes launched together expire together. The control on expiry is the
+PodDisruptionBudget, which the drain respects, so workloads need PDBs. The example PDBs set
+`unhealthyPodEvictionPolicy: AlwaysAllow` (stable since Kubernetes 1.31): pods that are not
+Ready, such as a crash-looping replica, can always be evicted, so they never block a drain.
+`terminationGracePeriod: 24h` is the backstop, not the mechanism. It caps how long a
+draining node waits for pods that still block eviction (a PDB that never allows it,
+`karpenter.sh/do-not-disrupt`) and then deletes them, so expiry and drift cannot stall
+indefinitely.
 `limits.cpu` (from `nodepool_cpu_limit`, default 100 vCPUs per pool) and `limits.memory`
 (from `nodepool_memory_limit`, default `400Gi` per pool) stop a runaway Deployment from
 becoming a runaway bill. The memory limit also covers memory-heavy instance types, which
@@ -181,10 +193,15 @@ marks every node as drifted, and Karpenter replaces the nodes gradually, within 
 budget. That gives a controlled rolling AMI upgrade instead of whatever `latest` resolves to
 on a given day. The pinned release must ship the `aws-k8s-<version>` variant for the
 cluster's Kubernetes version, so a Kubernetes upgrade starts with a Bottlerocket bump (see
-[operations.md](operations.md#upgrading-kubernetes)). The system node group works differently. The EKS module resolves the latest
-EKS Bottlerocket release for the cluster version on each plan
-(`use_latest_ami_release_version`, the module default). An apply after a new release
-therefore rolls the two system nodes through the managed node group's rolling update.
+[operations.md](operations.md#upgrading-kubernetes)). The system node group runs the same
+release. Its AMI release version comes from the public SSM parameter that Bottlerocket
+publishes for each release, `/aws/service/bottlerocket/aws-k8s-<version>/arm64/<release>/image_version`
+(a value such as `1.71.0-<commit>`, the form managed node groups accept). The module default,
+`use_latest_ami_release_version`, reads the latest release on every plan instead, so any
+apply after a new Bottlerocket release would roll the system nodes. With the pin, bumping
+`bottlerocket_version` rolls them once, through the managed node group's rolling update. A
+release without the cluster's variant fails the plan at that lookup, before anything
+changes, instead of leaving the `EC2NodeClass` unable to resolve its alias.
 
 **IMDSv2 with hop limit 1.** `httpTokens: required` and `httpPutResponseHopLimit: 1` on
 Karpenter nodes. The EKS module applies the same default to the system node group. Pods sit
@@ -312,9 +329,11 @@ AWS was checked. See [local-testing.md](local-testing.md) for the commands.
   each release, not on locals, so a value that never reaches its resource fails a test. They
   assert EKS 1.37, the subnet CIDRs, the AZ-ID exclusion and the guard for too few AZs, the
   discovery tags, single NAT by default and one per AZ on request, KMS Secrets encryption,
-  the system node group's taint, label, capacity type and encrypted volumes, network policy
-  on, add-ons before compute, and access entries, including the `kube-system` scope of the
-  read-only entry. For Karpenter they assert that the interruption queue and `AWS_REGION`
+  the system node group's taint, label, capacity type and encrypted volumes, its Bottlerocket
+  release taken from the SSM parameter of `bottlerocket_version` rather than the latest,
+  network policy on, add-ons before compute and at the EKS default version unless
+  `addon_versions` pins a build, and access entries, including the `kube-system` scope of
+  the read-only entry. For Karpenter they assert that the interruption queue and `AWS_REGION`
   are wired into the controller, the chart versions are pinned, `skip_crds` is set, both
   architectures and both capacity types are present, the graviton pool is tainted and x86
   is not, the CPU and memory limits follow their variables, and the node-pool release
@@ -330,22 +349,26 @@ AWS was checked. See [local-testing.md](local-testing.md) for the commands.
   and memory limits, and `values.schema.json` rejecting unknown keys, wrong types, unknown
   architectures and malformed taints.
 - **kind** (Kubernetes 1.37) with the real `karpenter-crd` 1.15.4. The rendered chart and
-  `examples/` pass a server-side dry run with strict field validation, which checks the
-  OpenAPI schemas and the CEL rules. A self-test first proves that invalid NodePools are
-  rejected, so the validation cannot silently pass. Pod Security `restricted` warnings count
-  as failures.
+  `examples/` (Deployments and their PodDisruptionBudgets) pass a server-side dry run with
+  strict field validation, which checks the OpenAPI schemas and the CEL rules. A self-test
+  first proves that invalid NodePools are rejected, so the validation cannot silently pass.
+  Pod Security `restricted` warnings count as failures.
 - **Script tests** with stubbed `terraform`, `kubectl` and `aws`. They check the teardown
   order, that teardown never destroys while NodeClaims remain, that it skips the Kubernetes
   steps when the cluster is already gone and stops on any other `describe-cluster` error, the
-  idempotency of the Spot service-linked role script, the Makefile's step order, and workflow
-  properties: SHA-pinned actions, no static keys, the production environment, plans without
-  the state lock, serialized applies, no apply for docs-only pushes, and a SARIF upload that
-  cannot fail CI. The workflow tests pass with the workflows under `terraform/` and at the
+  idempotency of the Spot service-linked role script, the Makefile's step order, the
+  post-apply checks in `verify.sh`, the plan fingerprint, the multi-arch image check, that
+  every pinned version agrees with `variables.tf` and the Makefile's images and tools with
+  `ci.yml`, and workflow properties: SHA-pinned actions, no static keys, the production
+  environment, plans without the state lock, serialized applies, an apply that needs the
+  reviewed plan and checks its fingerprint, no apply for docs-only pushes, and a SARIF upload
+  that cannot fail CI. The workflow tests pass with the workflows under `terraform/` and at the
   repository root.
 - **Scanners**: tflint with the AWS ruleset (including inside the modules), checkov on
   Terraform and on the rendered Kubernetes manifests (every suppression has a written
   reason), gitleaks on the full git history, actionlint and shellcheck.
 
 These checks cannot catch runtime behaviour: IAM permission gaps that AWS reports only at
-call time, add-on version resolution for 1.37, Spot capacity in the chosen region, and
-service quotas. Those surface on the first apply, or on the first `make demo`.
+call time, add-on version resolution for 1.37, the Bottlerocket SSM parameters for 1.37,
+Spot capacity in the chosen region, and service quotas. Those surface on the first apply, or
+on the first `make demo`.

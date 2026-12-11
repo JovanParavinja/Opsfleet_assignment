@@ -1,35 +1,37 @@
 #!/usr/bin/env bash
 # Validate the node-pool chart and the developer examples against the real
 # Karpenter CRDs (OpenAPI schema and CEL rules) on a throwaway kind cluster.
-# Needs docker, kind, kubectl and helm; never needs AWS.
+# Needs docker, kind, kubectl, helm and jq; never needs AWS.
 #
-# Usage: scripts/validate-manifests.sh [--self-test]
-#   (no flag)    self-test, then the rendered chart and examples/.
+# Usage: scripts/validate-manifests.sh [--self-test | --versions]
+#   (no flag)    check the example images (scripts/check-images.sh), then the
+#                self-test, then the rendered chart and examples/.
 #   --self-test  only prove that validation is real: invalid NodePools must be
 #                rejected by the API server.
+#   --versions   print the versions it validates against, then exit.
 #
 # Environment:
-#   KIND_CLUSTER_NAME  kind cluster to use (default: karpenter-validate). An
-#                      existing cluster is reused and never deleted.
-#   KEEP_CLUSTER       1 keeps a cluster this script created (default: 0).
-#   KARPENTER_VERSION  karpenter-crd chart version (default: 1.15.4).
-#   KIND_NODE_IMAGE    node image (default: Kubernetes 1.37, pinned by digest).
+#   KIND_CLUSTER_NAME     kind cluster to use (default: karpenter-validate). An
+#                         existing cluster is reused and never deleted.
+#   KEEP_CLUSTER          1 keeps a cluster this script created (default: 0).
+#   KARPENTER_VERSION     karpenter-crd chart version (default: karpenter_version
+#                         in variables.tf).
+#   BOTTLEROCKET_VERSION  release in the chart's AMI alias (default:
+#                         bottlerocket_version in variables.tf).
+#   KIND_NODE_IMAGE       node image (default: Kubernetes 1.37, pinned by digest;
+#                         scripts/tests/run.sh checks it matches kubernetes_version).
 #
 # Your kubeconfig and current context are never touched: kind, kubectl and
 # helm use a temporary kubeconfig that is removed on exit.
 set -euo pipefail
 
-KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME:-karpenter-validate}
-KEEP_CLUSTER=${KEEP_CLUSTER:-0}
-KARPENTER_VERSION=${KARPENTER_VERSION:-1.15.4}
-KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5}
+usage() { printf 'Usage: %s [--self-test | --versions]  (see the header of this script)\n' "$0"; }
 
-usage() { printf 'Usage: %s [--self-test]  (see the header of this script)\n' "$0"; }
-
-self_test_only=0
+mode=all
 case "${1:-}" in
   "") ;;
-  --self-test) self_test_only=1 ;;
+  --self-test) mode=self-test ;;
+  --versions) mode=versions ;;
   -h | --help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -41,11 +43,38 @@ abs_dir() { (cd "$1" && { pwd -W 2>/dev/null || pwd; }); }
 ROOT_DIR=$(abs_dir "$(dirname "$0")/..")
 CHART_DIR="$ROOT_DIR/charts/karpenter-nodepools"
 EXAMPLES_DIR="$ROOT_DIR/examples"
+VARIABLES_TF="$ROOT_DIR/variables.tf"
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-for tool in docker kind kubectl helm; do
+# The default of a string variable in variables.tf, the one place the pinned
+# versions are set: the first `default = "..."` line of its top-level block.
+tf_default() { # variable
+  local value
+  value=$(awk -v name="$1" '
+    $0 ~ "^variable[[:space:]]+\"" name "\"[[:space:]]*[{]" { on = 1; next }
+    on && /^}/ { exit }
+    on && /^[[:space:]]*default[[:space:]]*=[[:space:]]*"/ {
+      sub(/^[[:space:]]*default[[:space:]]*=[[:space:]]*"/, ""); sub(/".*/, ""); print; exit
+    }' "$VARIABLES_TF")
+  [[ -n $value ]] || die "cannot read the default of variable \"$1\" from $VARIABLES_TF"
+  printf '%s\n' "$value"
+}
+
+KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME:-karpenter-validate}
+KEEP_CLUSTER=${KEEP_CLUSTER:-0}
+if [[ -z ${KARPENTER_VERSION:-} ]]; then KARPENTER_VERSION=$(tf_default karpenter_version); fi
+if [[ -z ${BOTTLEROCKET_VERSION:-} ]]; then BOTTLEROCKET_VERSION=$(tf_default bottlerocket_version); fi
+KIND_NODE_IMAGE=${KIND_NODE_IMAGE:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5}
+
+if [[ $mode == versions ]]; then
+  printf '%s\n' "KARPENTER_VERSION=$KARPENTER_VERSION" "BOTTLEROCKET_VERSION=$BOTTLEROCKET_VERSION" \
+    "KIND_NODE_IMAGE=$KIND_NODE_IMAGE"
+  exit 0
+fi
+
+for tool in docker kind kubectl helm jq; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required but not installed"
 done
 
@@ -129,20 +158,23 @@ self_test() {
 
 # Fail fast, before spending time on a cluster.
 rendered="$WORK_DIR/karpenter-nodepools.yaml"
-if [[ $self_test_only == 0 ]]; then
+if [[ $mode == all ]]; then
   [[ -d $EXAMPLES_DIR ]] || die "examples directory not found: $EXAMPLES_DIR"
   log "Rendering charts/karpenter-nodepools"
   # Shaped like the values Terraform renders (local.nodepool_values).
-  cat >"$WORK_DIR/values.yaml" <<'EOF'
+  cat >"$WORK_DIR/values.yaml" <<EOF
 clusterName: validate
 nodeRoleName: validate-karpenter-node
-amiAlias: bottlerocket@v1.71.0
+amiAlias: bottlerocket@$BOTTLEROCKET_VERSION
 tags:
   Project: validate
   ManagedBy: terraform
 EOF
   helm template karpenter-nodepools "$CHART_DIR" --namespace kube-system \
     --values "$WORK_DIR/values.yaml" >"$rendered"
+
+  log "Checking the example images: pinned by digest, linux/amd64 and linux/arm64"
+  bash "$ROOT_DIR/scripts/check-images.sh" "$EXAMPLES_DIR"/*.yaml
 fi
 
 existing_clusters=$(kind get clusters 2>/dev/null) || die "kind cannot list clusters; is Docker running?"
@@ -163,7 +195,7 @@ kubectl wait --for=condition=Established --timeout=60s \
   crd/nodepools.karpenter.sh crd/ec2nodeclasses.karpenter.k8s.aws
 
 self_test
-if [[ $self_test_only == 1 ]]; then exit 0; fi
+if [[ $mode == self-test ]]; then exit 0; fi
 
 log "Validating the rendered node-pool chart"
 dry_run -f "$rendered"

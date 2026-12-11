@@ -14,7 +14,7 @@ output "backend_config_path" {
 }
 
 output "github_plan_role_arn" {
-  description = "Role for terraform plan on pull requests (CI variable AWS_PLAN_ROLE_ARN); null unless enable_github_oidc."
+  description = "Role for terraform plan on pull requests and pushes to main (CI variable AWS_PLAN_ROLE_ARN); null unless enable_github_oidc."
   value       = one(aws_iam_role.github_plan[*].arn)
 }
 

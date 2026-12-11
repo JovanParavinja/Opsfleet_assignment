@@ -1,7 +1,8 @@
 # Operations
 
-Running costs, Kubernetes upgrades, the teardown in detail, what a teardown leaves behind,
-and how to remove the bootstrap stack. Run every command from `terraform/`.
+Running costs, Kubernetes upgrades, releasing a stuck state lock, the teardown in detail,
+what a teardown leaves behind, and how to remove the bootstrap stack. Run every command from
+`terraform/`.
 
 ## Cost
 
@@ -23,19 +24,53 @@ instances, typically a few cents per hour each. Consolidation removes them withi
 ## Upgrading Kubernetes
 
 Upgrade one minor version at a time. Change the versions in this order, each through a
-reviewed apply (the last two may share one):
+reviewed apply:
 
 1. `karpenter_version`: a release that supports the new Kubernetes version (see Karpenter's
    compatibility matrix).
-2. `bottlerocket_version`: a release that ships the `aws-k8s-<new version>` variant.
-   Karpenter resolves the `bottlerocket@<version>` alias through the public SSM parameters
-   of the variant that matches the cluster's Kubernetes version. If the pinned release has
-   no such variant, the alias does not resolve, the `EC2NodeClass` is not ready, and
-   Karpenter launches no nodes until the version is bumped.
-3. `kubernetes_version`. The apply upgrades the control plane, then rolls the system node
-   group to the latest Bottlerocket release for the new version, and moves the managed
-   add-ons to their newest version for it. Karpenter's nodes drift to the AMI of the new
-   variant and are replaced within the disruption budget.
+2. `bottlerocket_version`: a release that ships the `aws-k8s-<new version>` variant, as well
+   as the current one, preferably the newest (see below). Both node types resolve the
+   release through the public SSM parameters of the variant that matches the cluster's
+   Kubernetes version: Karpenter its `bottlerocket@<version>` alias, the system node group
+   its AMI release version. Karpenter's nodes drift to the new release and are replaced
+   within the disruption budget. The system node group rolls once, within its update config
+   (the module default lets a third of the nodes be unavailable at a time).
+3. `kubernetes_version`. If the pinned Bottlerocket release has no variant for the new
+   version, the plan fails at the system node group's SSM lookup, before anything changes.
+   The apply upgrades the control plane and rolls the system node group to the new version.
+   The managed add-ons then move to the default version EKS sets for the new Kubernetes
+   version; builds pinned in `addon_versions` must be updated in the same change.
+   Karpenter's nodes drift to the AMI of the new variant and are replaced within the
+   disruption budget.
+
+**Why the newest Bottlerocket release in step 2.** A Bottlerocket release has the same
+release version, `<release>-<commit>`, in every Kubernetes variant, so step 3 does not
+change the system node group's `release_version`. The AWS provider then sends EKS
+only the new Kubernetes version, and EKS rolls the nodes to its latest Bottlerocket release
+for that version. When that is the pinned release, nothing else happens. If a newer release
+came out in between, the next plan shows the node group's `release_version` going from that
+release back to the pin. Rather than roll the system nodes back, set `bottlerocket_version`
+to the release the plan shows as the current value (`1.72.1-<commit>` becomes `v1.72.1`).
+The system nodes then stay as they are, and Karpenter's nodes drift to the same release.
+
+## Releasing a stuck state lock
+
+The state uses S3 native locking (`use_lockfile = true`): while Terraform holds the lock,
+a `.tflock` object sits next to the state object, and there is no DynamoDB table. An apply
+that was cancelled or timed out, in CI or on a workstation, can exit without deleting it.
+Every later plan or apply that takes the lock then fails with `Error acquiring the state
+lock`, and the error's lock info shows the lock `ID`, `Who` took it and when. In CI only the
+apply job takes the lock, for its plan and its apply; the plan job runs with `-lock=false`.
+Local plans and applies take it too. To release it:
+
+1. Confirm that nothing still holds it on purpose. No apply run is in progress in the
+   repository's Actions tab (or `gh run list --status in_progress`), and the person or host
+   in `Who` is not running Terraform. Releasing the lock of a live run lets two writers
+   change the state at once.
+2. Release it with the ID from the error: `terraform force-unlock <LOCK_ID>` (after
+   `make init`). Terraform asks for confirmation and deletes the `.tflock` object.
+3. Run a new plan and review it before applying. The cancelled apply may have finished some
+   changes; the state records those, and the plan shows what is left.
 
 ## Teardown
 

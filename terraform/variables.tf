@@ -138,13 +138,29 @@ variable "karpenter_version" {
 }
 
 variable "bottlerocket_version" {
-  description = "Bottlerocket release pinned in the EC2NodeClass AMI alias. Bumping it makes Karpenter replace nodes gradually (drift), within the disruption budget. It must ship the aws-k8s-<kubernetes_version> variant, otherwise the alias does not resolve and Karpenter launches no nodes: bump it before, or together with, kubernetes_version."
+  description = "Bottlerocket release for every node: the EC2NodeClass AMI alias (Karpenter nodes) and the system node group's AMI release version. Bumping it makes Karpenter replace its nodes gradually (drift), within the disruption budget, and rolls the system node group once. It must ship the aws-k8s-<kubernetes_version> variant, otherwise the plan fails (the system node group's SSM lookup): bump it before kubernetes_version (docs/operations.md)."
   type        = string
   default     = "v1.71.0"
 
   validation {
     condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+$", var.bottlerocket_version))
     error_message = "bottlerocket_version must be a pinned release such as \"v1.71.0\" (not \"latest\")."
+  }
+}
+
+variable "addon_versions" {
+  description = "Exact EKS add-on builds, keyed by add-on name (vpc-cni, eks-pod-identity-agent, kube-proxy, coredns), e.g. { coredns = \"v1.13.2-eksbuild.1\" }. Add-ons not listed get the version EKS marks as the default for kubernetes_version. A listed build must support kubernetes_version, so update it in the same change as a Kubernetes upgrade."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for name in keys(var.addon_versions) : contains(["vpc-cni", "eks-pod-identity-agent", "kube-proxy", "coredns"], name)])
+    error_message = "addon_versions keys must be add-ons this stack installs: vpc-cni, eks-pod-identity-agent, kube-proxy or coredns."
+  }
+
+  validation {
+    condition     = alltrue([for version in values(var.addon_versions) : can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+-eksbuild\\.[0-9]+$", version))])
+    error_message = "addon_versions values must be EKS add-on builds such as \"v1.13.2-eksbuild.1\"."
   }
 }
 

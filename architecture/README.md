@@ -224,7 +224,8 @@ warning through an SQS queue and drains the node.
 
 - **Pods:** a Horizontal Pod Autoscaler (HPA) scales the API on CPU. Prod keeps at least three
   replicas, spread across AZs and capacity types (topology spread constraints); a
-  PodDisruptionBudget keeps two running.
+  PodDisruptionBudget keeps two running, and pods that are not Ready never block a node drain
+  ([Appendix B](#b-cluster-add-ons-and-in-cluster-security)).
 - **Nodes:** Karpenter launches right-sized nodes for pending pods, consolidates underused ones (at
   most 10% at a time) and replaces every node within 30 days.
 - **Requests and limits:** set from observed usage; no CPU limit on the API, because throttling
@@ -234,7 +235,7 @@ warning through an SQS queue and drains the node.
 
 - **At launch:** Argo CD (rolling updates gated by readiness probes; rollback is a Git revert), the
   HPA with metrics-server, Karpenter, the AWS Load Balancer Controller, External Secrets Operator,
-  Kyverno, Fluent Bit and the ADOT collector
+  Kyverno, Fluent Bit, and the ADOT collector with kube-state-metrics
   ([Appendix B](#b-cluster-add-ons-and-in-cluster-security)).
 - **When a trigger fires:** Argo Rollouts canaries with automated analysis, once prod API traffic
   stays above roughly 100 requests a minute ([Appendix C](#c-canary-releases-with-argo-rollouts)).
@@ -304,7 +305,10 @@ PII-table access.
 copies daily snapshots, cross-Region and cross-account in one action, to the Backup account's
 `us-west-2` vault, covering both Region loss and a compromised prod account. **Vault Lock in
 compliance mode** stops anyone (your admins, an attacker, or AWS) deleting copies within their
-35-day retention. Restores are tested monthly and a full DR drill runs quarterly.
+35-day retention. Restores are tested monthly and a full DR drill runs quarterly. Between tests,
+alarms watch the jobs themselves: a backup or copy job that fails, expires or is aborted pages
+on-call through EventBridge, and an alarm in the Backup account fires if no new copy has landed
+there for 26 hours ([Appendix G](#g-database-details)).
 
 **High availability.** Aurora keeps six copies of the data across three AZs. If the writer fails,
 Aurora promotes the reader, typically in under 60 seconds, per AWS
@@ -427,8 +431,9 @@ flowchart TB
 
 *Figure 5. CI/CD and GitOps promotion flow.*
 
-1. **Pull request:** the checks shown (pytest and Jest unit tests; Trivy scans a test image);
-   merging needs a review and green checks.
+1. **Pull request:** the checks shown (pytest and Jest unit tests; Trivy scans a test image for
+   vulnerabilities and secrets) plus a gitleaks secret scan; merging needs a review and green
+   checks.
 2. **Merge to `main`:** CI pushes the signed multi-arch image as `:<git-sha>`; a bot commits its
    digest to `envs/dev`, which deploys automatically.
 3. **Dev to staging:** when dev smoke tests pass, a pull request promoting the digest to staging
@@ -443,6 +448,13 @@ flowchart TB
 old and new code both work), SPA releases to versioned S3 prefixes, and Terraform, which plans on
 every pull request and applies on merge; prod applies need approval and run on a runner inside the
 VPC. Pipeline details: [Appendix F](#f-delivery-details).
+
+**Secrets never enter Git or images.** GitHub push protection rejects a push that contains a
+recognised credential, and gitleaks checks every pull request as well. A secret the build needs
+(for example, a private package token) reaches it only through a BuildKit secret mount, which hands
+it to one build step without storing it; `ARG`, `ENV` or `COPY` would keep it in the image. If a
+secret leaks anyway, we revoke and rotate it first, then clean the history
+([Appendix E](#e-container-build-and-registry)).
 
 **Alternatives:**
 
@@ -464,6 +476,16 @@ VPC. Pipeline details: [Appendix F](#f-delivery-details).
 - **SLOs (service level objectives, our internal targets):** 99.9% monthly availability (about 43
   minutes of error budget) and p95 latency under 300 ms. Alerts fire on error-budget burn and route
   to Slack and an on-call tool, so people are paged only for problems users feel.
+- **Unattended work:** anything that runs on a schedule or from a queue alerts when it fails *and*
+  when it silently stops: backup and copy jobs ([4](#4-database)); Kubernetes CronJobs (for
+  example, batched GDPR erasure runs) whose last successful run is older than their schedule
+  allows; and every queue and dead-letter queue, on depth and oldest-message age (Karpenter's Spot
+  interruption queue now, the Phase 2 worker queues later).
+- **Monitoring the monitoring:** an always-firing *watchdog* alert travels the whole alert path to
+  the on-call tool's heartbeat check, which pages if it stops arriving (a dead man's switch). Each
+  scrape target alerts when it is down or missing, each service's log group alarms when ingestion
+  drops to zero, and Fluent Bit buffers to a capped area of disk, so a CloudWatch Logs outage drops
+  the oldest logs instead of filling the node's disk ([Appendix I](#i-alerting-details)).
 - **Database:** CloudWatch Database Insights, plus alarms on ACU usage, replica lag and proxy
   connections.
 
@@ -507,7 +529,7 @@ not the whole next phase.
 | **2. Growth** | Tens of thousands of users a day | More Aurora readers, read/write split | Writer above 70% of max ACU for 7 days, or reads dominate load |
 | | | ElastiCache (Valkey) for hot reads | Repeated identical reads; p95 SLO at risk 3+ days |
 | | | Aurora Global Database, pilot-light EKS in `us-west-2`, game days | 4–8 h of Region downtime no longer acceptable, or a contract needs a 1 h RTO |
-| | | SQS queue workers, scaled by KEDA | Over 10% of request time spent on non-interactive work |
+| | | SQS queue workers, each queue with a dead-letter queue, scaled by KEDA | Over 10% of request time spent on non-interactive work |
 | | | Amazon Macie scanning S3 for PII | PII starts landing in S3 (uploads, exports), or a SOC 2 or GDPR audit is scheduled |
 | | | CloudWatch RUM (real-user monitoring in the browser) | Users report slowness or errors that server-side metrics do not show, or a frontend SLO is agreed |
 | **3. Scale** | Millions of users | CloudFront caching of cacheable API responses | Read-heavy public endpoints dominate |
@@ -528,6 +550,8 @@ agree the SLOs; name owners for security findings and monthly cost reviews.
 | Bottlerocket | AWS's minimal Linux for container nodes: little to attack, updated as a whole image. |
 | Canary release | Sending a small share of traffic to a new version first and widening it only while error rate and latency stay healthy. |
 | CODEOWNERS | A GitHub file naming who must approve changes to given paths; here, prod changes need a second engineer. |
+| Dead-letter queue | A side queue that keeps messages a consumer repeatedly failed to process, or events that could not be delivered, instead of losing them; here, any message arriving in one raises an alarm. |
+| Dead man's switch | An alert that fires all the time on purpose (the watchdog); the on-call tool pages when it stops arriving, because that means the alerting path itself is broken. |
 | EKS Pod Identity | Gives each Kubernetes service account its own IAM role, so pods get short-lived AWS credentials instead of stored keys. |
 | Expand/contract migration | Changing a database schema in two releases: first add what the new code needs (expand) so old and new code both work, later remove what is no longer used (contract). |
 | GitOps | Git holds the desired state of each environment, and a tool in the cluster (Argo CD) pulls and applies it, so every change is a reviewed commit and rollback is a revert. |
@@ -585,14 +609,19 @@ Supports [3. Compute platform](#3-compute-platform).
   there is no password ([4](#4-database)).
 - **Add-on ownership:** Terraform installs the EKS-managed add-ons (VPC CNI, CoreDNS, kube-proxy, Pod
   Identity Agent). Argo CD manages the rest: Load Balancer Controller, External Secrets,
-  metrics-server, Karpenter, Kyverno, Fluent Bit and the ADOT collector. Argo Rollouts and KEDA
-  join when their triggers fire.
+  metrics-server, Karpenter, Kyverno, Fluent Bit, the ADOT collector and kube-state-metrics. Argo
+  Rollouts and KEDA join when their triggers fire.
 - **Prod node capacity:** the on-demand base is its own NodePool with a higher weight and a CPU limit
   sized to the baseline load; once it is full, Karpenter launches burst capacity from the Spot pool.
 - **Requests and limits:** every container declares requests, set from observed usage (the Vertical
   Pod Autoscaler only recommends). Memory limit equals memory request; the API has no CPU limit.
 - **Namespace guardrails:** a LimitRange and a ResourceQuota per namespace; PriorityClasses protect
   the API from batch work.
+- **Disruption budgets:** every PodDisruptionBudget sets `unhealthyPodEvictionPolicy: AlwaysAllow`
+  (stable since Kubernetes 1.31). Under the default, `IfHealthyBudget`, a release whose pods
+  crash-loop or never turn Ready leaves the application below its budget, so evictions are refused
+  and drains for consolidation, Spot interruptions or upgrades wait on the broken release. With
+  `AlwaysAllow`, pods that are not Ready can always be evicted; healthy pods stay protected.
 - **Security:**
   - EKS Pod Identity gives each service account its own IAM role.
   - Pod Security Standard `restricted` in application namespaces; system namespaces use `baseline`,
@@ -642,6 +671,15 @@ Supports [3. Compute platform](#3-compute-platform).
   when a relevant new CVE (publicly catalogued vulnerability) appears; lifecycle policies expire old
   images; workload accounts can pull; a pull-through cache mirrors public base images; images
   replicate to `us-west-2` for DR.
+- **Secrets:** CI passes build secrets with BuildKit's `--secret` option and the Dockerfile reads
+  them in `RUN --mount=type=secret`, so they never reach a layer or the image history. Docker's
+  `SecretsUsedInArgOrEnv` build check, made fatal with `# check=error=true`, rejects secret-like
+  `ARG` or `ENV` names. Trivy keeps secret scanning on for images (its default), so a credential
+  baked into a layer fails the build. Push protection on private repositories needs GitHub Secret
+  Protection (licensed per active committer); gitleaks adds rules for our own token formats.
+- **When a secret leaks:** revoke and rotate it first, because clones, forks and cached pull
+  request views keep old commits whatever we rewrite; check CloudTrail or the provider's logs for
+  its use; then remove it from history with git-filter-repo and replace any affected images in ECR.
 
 ### F. Delivery details
 
@@ -670,6 +708,14 @@ Supports [4. Database](#4-database).
   Backup account; TLS is enforced with `rds.force_ssl`.
 - **Restore testing:** AWS Backup restore testing restores a snapshot monthly and runs a validation
   query against it.
+- **Backup alerts:** in the prod account, an EventBridge rule matches `Backup Job State Change` and
+  `Copy Job State Change` events in state `FAILED`, `ABORTED` or `EXPIRED` (a backup job that did
+  not finish within its window) and sends them to on-call. AWS Backup sends these events on a
+  best-effort basis, so absence is checked separately: in the Backup account, a scheduled Lambda
+  function reads the newest recovery point in the locked vault (`ListRecoveryPointsByBackupVault`)
+  and publishes its age. A CloudWatch alarm fires above 26 hours (the daily copy plus slack) and
+  treats missing data as breaching, so a stopped checker alarms too. Because it measures where
+  copies land, it also catches a backup plan deleted in a compromised prod account.
 - **Dev without a proxy:** a cluster with an RDS Proxy does not auto-pause, so dev connects directly
   with IAM authentication.
 
@@ -694,3 +740,27 @@ Supports [8. Cost](#8-cost). USD per month, same basis as the summary.
 | Backups, logs, registry, secrets | Snapshot copies, Log Archive, ECR, KMS; in prod also the DR prerequisites (`us-west-2` keys, secret and image replicas) | ~30 | ~10 | ~50–100 |
 | **Subtotal** | | **~1,450–1,750** | **~660–840** | **~210–410** |
 | **Total** | | | | **roughly 2,300–3,000** |
+
+### I. Alerting details
+
+Supports [7. Observability](#7-observability). Prometheus rules run in Amazon Managed Service for
+Prometheus, whose alert manager sends to Amazon SNS; CloudWatch alarms and EventBridge rules use the
+same SNS topics, which feed Slack and the on-call tool.
+
+- **Watchdog:** a rule on `vector(1)` always fires, and the alert manager repeats it every few
+  minutes (`repeat_interval`) to the on-call tool's heartbeat check, which pages after about 15
+  minutes of silence. It proves that rule evaluation, the alert manager, SNS and the on-call
+  integration all work.
+- **Scrape targets:** `up == 0` catches a target that is down; `absent(up{job="..."})` catches one
+  that has vanished from discovery, or a stopped ADOT collector.
+- **CronJobs:** kube-state-metrics exposes `kube_cronjob_status_last_successful_time`; the alert
+  fires when the time since it exceeds the schedule interval plus a grace period.
+- **Queues:** CloudWatch alarms on `ApproximateNumberOfMessagesVisible` and
+  `ApproximateAgeOfOldestMessage`, with thresholds from each consumer's normal processing time. A
+  dead-letter queue alarms on its first message and keeps messages longer than its source queue,
+  because a message moved from a standard queue keeps its original timestamp. The EventBridge rules
+  that route alerts have dead-letter queues too.
+- **Logs:** in prod, each service's log group alarms when `IncomingLogEvents` is zero for 15
+  minutes, with missing data treated as breaching. Fluent Bit buffers on the node's disk
+  (`storage.type filesystem`) with a cap per output (`storage.total_limit_size`); at the cap it
+  discards the oldest chunks, so the buffer cannot fill the disk.

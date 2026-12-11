@@ -58,6 +58,14 @@ mock_data "aws_eks_addon_version" {
   }
 }
 
+# The system node group's Bottlerocket release version, in the form the public
+# .../<version>/image_version parameter holds: version plus build commit.
+mock_data "aws_ssm_parameter" {
+  defaults = {
+    value = "1.71.0-00000000"
+  }
+}
+
 ################################################################################
 # Resources
 ################################################################################

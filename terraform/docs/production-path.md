@@ -16,12 +16,27 @@ cost), see [architecture/README.md](../../architecture/README.md).
   production, shared services (ECR, CI identities) and security (logs, GuardDuty and
   Security Hub administration). Each environment gets its own state bucket and its own CI
   roles. Promotion becomes the same code with different inputs, never a copy.
-- **Least-privilege CI.** Replace `AdministratorAccess` on the apply role with policies
-  scoped to the services the stack manages, plus a permissions boundary on every IAM role
-  it creates, and `ReadOnlyAccess` on the plan role with a read policy for those services.
-  Pin the branch in the OIDC trust (`github_oidc_sub_includes_ref`), and apply the reviewed
-  plan artifact instead of re-planning at apply time (private repository or encrypted
-  artifact, see [ci-cd.md](ci-cd.md#trade-offs-and-production-hardening)).
+- **Least-privilege CI, proven rather than assumed.** Replace `AdministratorAccess` on the
+  apply role with a policy generated from what the pipeline actually calls: run the apply
+  role through a full apply, an upgrade (Kubernetes version, Karpenter, Bottlerocket) and a
+  destroy in a sandbox account, then let IAM Access Analyzer generate the policy from that
+  CloudTrail activity. Then prove it: attach only the generated policy and repeat the full
+  apply, upgrade and destroy, which must all succeed. Two traps decide whether the proof
+  means anything:
+  - Check every conditioned action against the condition keys the Service Authorization
+    Reference lists for it. A condition on a key the action never sends does not narrow
+    the Allow, it turns it into a silent deny that only shows when that call is made.
+  - A missing List or Describe permission can surface as an empty result rather than
+    AccessDenied, for example where a tool reads a failed lookup as "nothing there". So the
+    proof checks outcomes (the resources exist, `scripts/verify.sh` passes, the destroy
+    leaves nothing behind), not only the absence of errors.
+
+  Add a permissions boundary on every IAM role the stack creates, and replace
+  `ReadOnlyAccess` on the plan role with a read policy for the same services. Pin the
+  branch in the OIDC trust (`github_oidc_sub_includes_ref`). The apply already applies
+  exactly the reviewed plan, checked by fingerprint (see
+  [ci-cd.md](ci-cd.md#applying-the-reviewed-plan)); with a private repository or an
+  encrypted artifact it could apply the reviewed plan file itself.
 
 ## Network
 
@@ -57,7 +72,9 @@ cost), see [architecture/README.md](../../architecture/README.md).
   stateful services). Pair `limits` with budgets per schedule, for example no consolidation
   or drift during business hours (budgets never hold back expiry or interruptions).
 - **Pod Disruption Budgets and topology spread** on every workload, so that consolidation,
-  drift and Spot interruptions never take a service below its minimum.
+  drift and Spot interruptions never take a service below its minimum. Like the examples,
+  each budget sets `unhealthyPodEvictionPolicy: AlwaysAllow`, so a crash-looping pod cannot
+  block a node drain.
 - **Upgrades.** Run the EKS version, add-ons, Karpenter and Bottlerocket on a regular
   cadence, staged through the environments. Bottlerocket bumps already roll out through
   drift within the disruption budget, and come first in a Kubernetes upgrade (see

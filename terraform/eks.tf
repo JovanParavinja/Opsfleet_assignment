@@ -1,3 +1,13 @@
+# Release version of the pinned Bottlerocket release (bottlerocket_version) for
+# the system node group, in the form managed node groups accept: version plus
+# build commit, e.g. "1.71.0-<commit>". Bottlerocket publishes this parameter
+# for every release next to the image_id parameter that Karpenter resolves the
+# same release through. The plan fails here if the release has no
+# aws-k8s-<kubernetes_version> variant.
+data "aws_ssm_parameter" "system_node_release_version" {
+  name = "/aws/service/bottlerocket/aws-k8s-${var.kubernetes_version}/arm64/${trimprefix(var.bottlerocket_version, "v")}/image_version"
+}
+
 locals {
   # Runs only Karpenter and cluster-critical add-ons (CoreDNS and the
   # DaemonSets, which tolerate the taint). The taint keeps application pods
@@ -7,6 +17,12 @@ locals {
     ami_type       = "BOTTLEROCKET_ARM_64"
     instance_types = var.system_node_instance_types
     capacity_type  = "ON_DEMAND"
+
+    # The same Bottlerocket release as the Karpenter nodes. The module default
+    # (use_latest_ami_release_version) reads the latest release on every plan,
+    # so any apply after a Bottlerocket release would roll these nodes.
+    use_latest_ami_release_version = false
+    ami_release_version            = nonsensitive(data.aws_ssm_parameter.system_node_release_version.value)
 
     min_size     = var.system_node_count
     desired_size = var.system_node_count
@@ -53,7 +69,7 @@ locals {
     launch_template_tags = local.tags
   }
 
-  cluster_addons = {
+  addon_settings = {
     vpc-cni = {
       before_compute = true
       # Enforces Kubernetes NetworkPolicy (eBPF network policy agent), e.g.
@@ -65,6 +81,18 @@ locals {
     }
     kube-proxy = {}
     coredns    = {}
+  }
+
+  # most_recent = false: the module installs the version EKS marks as the
+  # default for kubernetes_version (data "aws_eks_addon_version"), not the
+  # newest build, so an unrelated apply does not upgrade an add-on whenever
+  # AWS publishes a build. AWS sets the default per Kubernetes version, so it
+  # moves with a Kubernetes upgrade. addon_versions pins exact builds instead.
+  cluster_addons = {
+    for name, addon in local.addon_settings : name => merge(addon, {
+      most_recent   = false
+      addon_version = lookup(var.addon_versions, name, null)
+    })
   }
 
   access_policy_arn_prefix = "arn:${data.aws_partition.current.partition}:eks::aws:cluster-access-policy"
