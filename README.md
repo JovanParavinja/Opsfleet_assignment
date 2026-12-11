@@ -28,9 +28,9 @@ I would take for a real client, roughly in order. For the cluster itself, the fu
   there ([steps](terraform/docs/ci-cd.md#6-move-the-workflows-to-the-repository-root-and-require-their-checks)), the pipeline is the only way to change infrastructure:
   - a pull request runs the checks and posts the plan;
   - a person reviews it;
-  - merging to `main` applies it.
-- **Apply exactly what was reviewed.** Today the apply job plans again on `main`. Instead, save the
-  plan from the reviewed commit as an artifact and apply that file, and fail if it is stale.
+  - merging to `main` plans the merged commit, a production reviewer approves that plan, and the
+    apply job applies it only if a fresh plan has the same fingerprint, then checks that Karpenter
+    and its node pools are ready.
 - **No human write access.** People get read-only roles in the AWS accounts, and only the
   pipeline's apply role can change resources. A break-glass role, with an alarm on every use, covers
   emergencies.
@@ -58,7 +58,9 @@ I would take for a real client, roughly in order. For the cluster itself, the fu
 
   Infracost posts the monthly cost change on each pull request.
 - **Least privilege for the pipeline.** Replace `AdministratorAccess` on the apply role with scoped
-  policies, and put a permissions boundary on every IAM role the pipeline creates.
+  policies, generated from CloudTrail with IAM Access Analyzer and proven by an apply, an upgrade
+  and a destroy in a sandbox account. Put a permissions boundary on every IAM role the pipeline
+  creates.
 - **Protected state and critical resources:**
   - `prevent_destroy` on the state bucket and its KMS key;
   - state replicated to a second Region;
