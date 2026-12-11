@@ -69,6 +69,30 @@ run "bad_bottlerocket_version_rejected" {
   expect_failures = [var.bottlerocket_version]
 }
 
+run "unknown_addon_in_addon_versions_rejected" {
+  command = plan
+
+  variables {
+    addon_versions = {
+      aws-ebs-csi-driver = "v1.50.0-eksbuild.1"
+    }
+  }
+
+  expect_failures = [var.addon_versions]
+}
+
+run "bad_addon_version_rejected" {
+  command = plan
+
+  variables {
+    addon_versions = {
+      coredns = "1.13.2"
+    }
+  }
+
+  expect_failures = [var.addon_versions]
+}
+
 run "bad_nodepool_memory_limit_rejected" {
   command = plan
 

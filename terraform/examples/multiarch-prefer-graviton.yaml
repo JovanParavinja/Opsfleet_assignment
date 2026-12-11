@@ -78,3 +78,19 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+---
+# Node drains evict one pod at a time; pods that are not Ready never block a drain (AlwaysAllow).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: demo-multiarch
+  namespace: demo
+  labels:
+    app.kubernetes.io/name: demo-multiarch
+    app.kubernetes.io/part-of: demo
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo-multiarch

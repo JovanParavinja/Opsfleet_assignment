@@ -77,11 +77,17 @@
 # Karpenter chart version, used for both karpenter-crd and karpenter.
 # karpenter_version = "1.15.4"
 
-# Bottlerocket release for Karpenter nodes. Bumping it replaces the nodes
-# gradually (drift), at most 10% of a pool at a time. It must ship the
-# aws-k8s-<kubernetes_version> variant, or Karpenter launches no nodes: bump
-# it before, or together with, kubernetes_version.
+# Bottlerocket release for every node: the Karpenter nodes and the system
+# node group. Bumping it replaces Karpenter nodes gradually (drift), at most
+# 10% of a pool at a time, and rolls the system node group once. It must ship
+# the aws-k8s-<kubernetes_version> variant, or the plan fails before anything
+# changes: bump it before kubernetes_version (see docs/operations.md).
 # bottlerocket_version = "v1.71.0"
+
+# Exact EKS add-on builds. Add-ons not listed run the version EKS marks as the
+# default for kubernetes_version. Update any pin in the same change as a
+# Kubernetes upgrade.
+# addon_versions = { coredns = "v1.13.2-eksbuild.1" }
 
 ################################################################################
 # Capacity
